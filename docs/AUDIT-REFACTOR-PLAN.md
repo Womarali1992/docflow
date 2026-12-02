@@ -22,18 +22,18 @@
 | R6 | `fix(clients): no password door for advisors` | DONE, draft PR #9 | `277ee94` | Finding 2. Create and PATCH accept only the declared profile fields. Password setup and reset use their existing account flows. The session regression now tests a client-initiated change and revocation of the other session. Astra signed off. Server 1023 / 27, frontend 71 / 12, lint 0 / 9, both typechecks and builds passed. |
 | R7 | `feat(audit): every change leaves a row` | DONE, draft PR #10 | `b5a1f13` | Findings 8 and 2. Adds client sign-in, reset-link, reopening, edit and template events, plus missing document/message/respond and account/MFA success events found by the route inventory. Edits record supplied field names. Reset issuance, signup, recovery-code rotation and the new workflow writes commit with their audit rows. Guard covers 59 mutating routes (57 action mappings, 2 read-marker exemptions). Flipped five rows and added two regressions. Astra re-review signed off. Server 1025 / 27 on local PostgreSQL 16, frontend 71 / 12, lint 0 / 9, both typechecks and builds passed. |
 | R8 | `fix(auth): the second step is throttled per account` | DONE, draft PR #11 | `edcdfa1` | Findings 3 and 9. One MFA failure budget per account across sessions and code-checking routes, with rejection auditing. Password login uses a current-cost dummy digest for missing and passwordless accounts. Astra re-review signed off. Focused 41 / 3, server 1026 / 27 on local PostgreSQL 16, frontend 71 / 12, lint 0 / 9, both typechecks and builds passed. |
-| R9 | `refactor(routes): ids and scope checked in one place` | DONE | (next commit records it) | Findings 4, 10, 11, search and catch-all. Central UUID validation and shared SQL client scope. Document-pinned message writes check visibility and thread membership under the document lock. Activity filtering, limit fallback and year-before-limit filtering have regressions. Public catch-all renders outside the authenticated layout. Astra re-review signed off. Server 1026 / 27, frontend 72 / 13, lint 0 / 9, both typechecks and builds passed. |
-| R10 | `chore(deps): npm audit fix` | NOT STARTED | | finding 12, non-major only |
+| R9 | `refactor(routes): ids and scope checked in one place` | DONE, draft PR #12 | `cd546f4` | Findings 4, 10, 11, search and catch-all. Central UUID validation and shared SQL client scope. Document-pinned message writes check visibility and thread membership under the document lock. Activity filtering, limit fallback and year-before-limit filtering have regressions. Public catch-all renders outside the authenticated layout. Astra re-review signed off. Server 1026 / 27, frontend 72 / 13, lint 0 / 9, both typechecks and builds passed. |
+| R10 | `chore(deps): npm audit fix` | DONE | frontend `5df42f8`, server (next commit records it) | Finding 12. Patched both lockfiles within the declared ranges. Astra signed off on both lockfile deltas. Each revision passed server 1026 / 27, frontend 72 / 13, lint 0 / 9, both typechecks and builds. The residual audit results are below. |
 
 Baseline recorded in R0 (2026-11-11, suite run alone, 572 s): server 976 tests / 27 files at
 `e9b37ad`, 1006 with R0's 30 `it.fails` tests; frontend 71 / 12 files; eslint 0 errors /
 9 warnings; both typechecks and the build pass. A step that flips its rows keeps the count; a
 step that adds guard tests raises it.
 
-Each step is one commit on `audit-refactor` and one draft PR (the user's choice, 2026-11-11):
-branch `audit-refactor-rN` at that commit, PR base `audit-refactor-r(N-1)` (R0's base is
-`whose-move-boards`), so each PR shows one step. A step's commit id is written into the ledger
-by the next step's commit.
+Each step has a draft PR with one commit on `audit-refactor`. R10 uses one commit per package
+in its draft. Branch `audit-refactor-rN` points at the step's final commit. Its PR base is
+`audit-refactor-r(N-1)`, with `whose-move-boards` as R0's base. The following step records each
+step's commit ID and draft number in the ledger.
 
 Every step runs the full server suite **alone** (`npx vitest run` in `server/`, nothing else
 touching `docflow_test`) and the four frontend gates before its commit, as in the firm book
@@ -227,9 +227,15 @@ already-dead session).
 
 ### R10 — `chore(deps): npm audit fix`
 
-`npm audit fix` (no `--force`) in both packages, one commit each, suite after each. The major
-upgrades (zod 4, drizzle-orm, react-router 7) are not in this plan: each is its own piece of
-work and none is reachable through the code as written.
+Run `npm audit fix` without `--force` in both packages, with one commit and one full verification
+run per package. Keep the declared ranges. Assess remaining production advisories before the
+pilot and track compatible upgrades separately.
+
+The 2026-12-02 npm audit reported 26 → 11 frontend package entries (3 production) and
+19 → 9 server entries (2 production). Neither tree had a critical entry after the fixes.
+Production entries remain for React Router, React Router DOM and Zod on the frontend, and
+Drizzle ORM and Zod on the server. npm proposes updates outside the declared ranges.
+Application reachability remains under assessment.
 
 ## Not in this plan
 
