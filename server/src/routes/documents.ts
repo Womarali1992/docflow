@@ -20,22 +20,20 @@
  */
 import { type Request, type Response } from 'express';
 import { asyncRouter } from './async-router.js';
-import fs from 'node:fs';
 import { and, desc, eq, isNotNull, isNull, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, schema } from '../db/client.js';
 import { authenticate, type AuthPayload } from '../middleware/auth.js';
 import { INSTRUCTIONS_MAX, NAME_MAX } from '../security/limits.js';
-import { absPathForKey } from '../files/store.js';
 import { recordActivity } from '../db/activity-log.js';
 import { auditRequest } from '../db/audit.js';
-import { contentDisposition } from '../files/filename.js';
 import { serializeDocument, serializeDocumentWithDecision, serializeReview } from './serialize.js';
 import { notify, notifyAdvisors } from '../notify.js';
 import { advisorOnly, badRequest, clientOnly, findDocument, findEngagement, findRequest, isId, notFound, requireOpenEngagement } from './scope.js';
 import { lockDocument, refusalBody } from '../workflow/publish.js';
 import { announceDecision, latestDecisions, recordDecision, type Decision, type DecisionSubject } from '../workflow/decisions.js';
 import { reviveLine, settleLine } from '../workflow/line-status.js';
+import { deliver } from '../files/deliver.js';
 import type { Document } from '../db/schema.js';
 
 const router = asyncRouter();
@@ -366,74 +364,41 @@ router.post('/:id/withdraw', async (req, res) => {
   res.json(serializeDocument(outcome.document));
 });
 
-/* --------------------------------------------------------------- legacy API */
+/* ---------------------------------------------------------- current bytes */
 
 /*
- * Download the document — that is, whichever version is current. A stable,
- * shareable link that does not name a version is the reason this outlived the
- * legacy tree it was built for; C2.4's per-version routes sit beside it for
- * when the caller means one specific version.
- *
- * Only a published, clean version is ever served (invariant 3).
+ * The document's current version, by a link that names no version: the one the
+ * portal's "Shared with you" page and the advisor's deliverables list use. It
+ * delivers through the same function as the per-version routes (2026-11-11
+ * audit, finding 5), so it is audited, typed from the bytes and sandboxed when
+ * inline. `?disposition=attachment` downloads; without it the file opens inline
+ * when a browser can show it safely, and downloads when not.
  */
 router.get('/:id/download', async (req, res) => {
   const doc = await findDocument(req.auth!, req.params.id);
   if (!doc) return notFound(res);
 
-  let abs: string | null = null;
-  let filename = doc.name;
-  let mime = doc.mimeType || 'application/octet-stream';
-  let size = doc.sizeBytes ?? null;
+  const [version] = doc.currentVersionId
+    ? await db.select().from(schema.documentVersions).where(eq(schema.documentVersions.id, doc.currentVersionId))
+    : [];
+  if (version) return deliver(req, res, doc, version, req.query.disposition === 'attachment' ? 'download' : 'open');
 
-  if (doc.currentVersionId) {
-    const [version] = await db.select().from(schema.documentVersions).where(eq(schema.documentVersions.id, doc.currentVersionId));
-    if (version) {
-      if (version.scanStatus !== 'clean' || version.publishedAt === null) {
-        return res.status(409).json({ error: 'This file is still being checked.', code: 'not_available_yet' });
-      }
-      try {
-        abs = absPathForKey(version.storageKey);
-      } catch {
-        return res.status(404).json({ error: 'File missing' });
-      }
-      filename = version.originalFilename;
-      mime = version.mimeType;
-      size = version.sizeBytes;
-    }
+  // No servable version. If something was uploaded and is still being
+  // checked, say so — "no file attached" would contradict the "we received
+  // it" the client was just given.
+  const [latest] = await db
+    .select()
+    .from(schema.documentVersions)
+    .where(eq(schema.documentVersions.documentId, doc.id))
+    .orderBy(desc(schema.documentVersions.versionNo))
+    .limit(1);
+  if (latest && latest.scanStatus !== 'infected') {
+    return res.status(409).json({ error: 'This file is still being checked.', code: 'not_available_yet' });
   }
-
-  if (!abs) {
-    // No servable version. If something was uploaded and is still being
-    // checked, say so — "no file attached" would contradict the "we received
-    // it" the client was just given.
-    const [latest] = await db
-      .select()
-      .from(schema.documentVersions)
-      .where(eq(schema.documentVersions.documentId, doc.id))
-      .orderBy(desc(schema.documentVersions.versionNo))
-      .limit(1);
-    if (latest && latest.scanStatus !== 'infected') {
-      return res.status(409).json({ error: 'This file is still being checked.', code: 'not_available_yet' });
-    }
-    if (latest) {
-      return res.status(409).json({ error: 'This file did not pass the virus check.', code: 'infected' });
-    }
-    return res.status(404).json({ error: 'No file attached' });
+  if (latest) {
+    return res.status(409).json({ error: 'This file did not pass the virus check.', code: 'infected' });
   }
-
-  const dispType = req.query.disposition === 'attachment' ? 'attachment' : 'inline';
-  res.setHeader('Content-Type', mime);
-  if (size) res.setHeader('Content-Length', String(size));
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'private, no-store');
-  res.setHeader('Content-Disposition', contentDisposition(dispType === 'attachment' ? 'attachment' : 'inline', filename));
-
-  const stream = fs.createReadStream(abs);
-  stream.on('error', () => {
-    if (!res.headersSent) res.status(404).json({ error: 'File missing' });
-    else res.destroy();
-  });
-  stream.pipe(res);
+  return res.status(404).json({ error: 'No file attached' });
 });
 
 /*

@@ -846,4 +846,21 @@ describe('hardening', () => {
 
     expect(offenders).toEqual([]);
   });
+
+  /* 2026-11-11 audit, R5: the older download route streamed the file itself,
+     with the recorded type, inline and unaudited (finding 5). Bytes reach a
+     browser only through files/deliver.ts, so no route may open the file. */
+  it('no route streams a stored file itself', () => {
+    const routesDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'routes');
+    const byteImports = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"](?:(?:node:)?fs(?:\/promises)?|\.\.\/files\/(?:store|sniff)(?:\.js)?)['"]/;
+    const fileResponse = /\.(?:sendFile|download)\s*\(/;
+    const offenders = sourceFiles(routesDir)
+      .filter((file) => {
+        const source = fs.readFileSync(file, 'utf8');
+        return byteImports.test(source) || fileResponse.test(source);
+      })
+      .map((file) => path.relative(routesDir, file));
+
+    expect(offenders).toEqual([]);
+  });
 });
