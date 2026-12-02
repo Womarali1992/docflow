@@ -138,6 +138,16 @@ router.post('/login', loginIpLimiter, loginEmailLimiter, async (req, res) => {
     }
 
     const stage = await openSession(req, res, 'client', client.id);
+    await audit({
+      action: 'auth.login',
+      targetType: 'client',
+      targetId: client.id,
+      clientId: client.id,
+      actorKind: 'client',
+      actorId: client.id,
+      ip: ipOf(req),
+      meta: { stage },
+    });
     const me = await clientMe(client.id);
     if (!me) return res.status(404).json({ error: 'Not found' });
     const state: AuthState = { stage, me };
@@ -168,7 +178,10 @@ router.post('/signup-provider', async (req, res) => {
   if (await providerEmailIsTaken(email)) return res.status(409).json({ error: 'Email already registered' });
 
   const passwordHash = await hashPassword(password);
-  const provider = await createFirmWithOwner({ name, email, passwordHash, firmName, passwordChangedAt: new Date() });
+  const provider = await createFirmWithOwner(
+    { name, email, passwordHash, firmName, passwordChangedAt: new Date() },
+    { ip: ipOf(req) }
+  );
 
   const stage = await openSession(req, res, 'provider', provider.id);
   const me = await providerMe(provider.id);
@@ -285,7 +298,9 @@ router.post('/password-reset/request', lookupLimiter, async (req, res) => {
   if (kind === 'provider') {
     const p = await findProviderByEmail(email);
     if (p && !p.deactivatedAt && p.passwordHash) {
-      const { token } = await createPasswordReset('provider', p.id);
+      const { token } = await createPasswordReset('provider', p.id, undefined, {
+        action: 'auth.reset_link_created', targetType: 'provider', targetId: p.id, ip: ipOf(req),
+      });
       await enqueueEmail({ template: 'password_reset', to: p.email, link: resetLink(token), firmName: await firmSignOff(p.firmId) });
     }
   } else {
@@ -293,7 +308,9 @@ router.post('/password-reset/request', lookupLimiter, async (req, res) => {
        firm, so the person can tell which account each one resets. */
     for (const c of await findClientsByEmail(email)) {
       if (c.deactivatedAt || !c.passwordHash) continue;
-      const { token } = await createPasswordReset('client', c.id);
+      const { token } = await createPasswordReset('client', c.id, undefined, {
+        action: 'auth.reset_link_created', targetType: 'client', targetId: c.id, clientId: c.id, ip: ipOf(req),
+      });
       await enqueueEmail({ template: 'password_reset', to: c.email, link: resetLink(token), firmName: await firmSignOff(c.firmId) });
     }
   }

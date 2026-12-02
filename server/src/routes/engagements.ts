@@ -302,11 +302,18 @@ router.patch('/:id', async (req, res) => {
   const parsed = patchSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
 
-  const [updated] = await db
-    .update(schema.engagements)
-    .set({ ...parsed.data, updatedAt: new Date() })
-    .where(eq(schema.engagements.id, engagement.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(schema.engagements)
+      .set({ ...parsed.data, updatedAt: new Date() })
+      .where(eq(schema.engagements.id, engagement.id))
+      .returning();
+    await auditRequest(req, {
+      action: 'engagement.edited', targetType: 'engagement', targetId: row.id, clientId: row.clientId,
+      meta: { fields: Object.keys(parsed.data) },
+    }, tx);
+    return row;
+  });
   res.json(serializeEngagement(updated));
 });
 
@@ -375,11 +382,17 @@ router.post('/:id/reopen', async (req, res) => {
   const engagement = await loadForAdvisor(req, res);
   if (!engagement) return;
 
-  const [updated] = await db
-    .update(schema.engagements)
-    .set({ status: 'open', closedAt: null, updatedAt: new Date() })
-    .where(eq(schema.engagements.id, engagement.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(schema.engagements)
+      .set({ status: 'open', closedAt: null, updatedAt: new Date() })
+      .where(eq(schema.engagements.id, engagement.id))
+      .returning();
+    await auditRequest(req, {
+      action: 'engagement.reopened', targetType: 'engagement', targetId: row.id, clientId: row.clientId,
+    }, tx);
+    return row;
+  });
   res.json(serializeEngagement(updated));
 });
 

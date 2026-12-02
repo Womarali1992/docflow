@@ -10,6 +10,7 @@ import { asyncRouter } from './async-router.js';
 import { asc, eq, isNull, and } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, schema } from '../db/client.js';
+import { auditRequest } from '../db/audit.js';
 import { authenticate, requireProvider } from '../middleware/auth.js';
 import { INSTRUCTIONS_MAX, NAME_MAX } from '../security/limits.js';
 import { ensureStarterTemplates } from '../workflow/starter-templates.js';
@@ -51,17 +52,21 @@ router.post('/', async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
 
   const now = new Date();
-  const [created] = await db
-    .insert(schema.requestTemplates)
-    .values({
-      firmId: req.auth!.firmId,
-      name: parsed.data.name,
-      kind: parsed.data.kind ?? 'custom',
-      items: parsed.data.items,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning();
+  const created = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(schema.requestTemplates)
+      .values({
+        firmId: req.auth!.firmId,
+        name: parsed.data.name,
+        kind: parsed.data.kind ?? 'custom',
+        items: parsed.data.items,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+    await auditRequest(req, { action: 'template.created', targetType: 'template', targetId: row.id }, tx);
+    return row;
+  });
   res.status(201).json(serializeTemplate(created));
 });
 
@@ -78,11 +83,18 @@ router.patch('/:id', async (req, res) => {
   const parsed = templateSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
 
-  const [updated] = await db
-    .update(schema.requestTemplates)
-    .set({ ...parsed.data, updatedAt: new Date() })
-    .where(eq(schema.requestTemplates.id, template.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(schema.requestTemplates)
+      .set({ ...parsed.data, updatedAt: new Date() })
+      .where(eq(schema.requestTemplates.id, template.id))
+      .returning();
+    await auditRequest(req, {
+      action: 'template.edited', targetType: 'template', targetId: row.id,
+      meta: { fields: Object.keys(parsed.data) },
+    }, tx);
+    return row;
+  });
   res.json(serializeTemplate(updated));
 });
 
@@ -95,10 +107,13 @@ router.delete('/:id', async (req, res) => {
   const template = await findTemplate(req.auth!, req.params.id);
   if (!template) return notFound(res);
 
-  await db
-    .update(schema.requestTemplates)
-    .set({ archivedAt: template.archivedAt ?? new Date(), updatedAt: new Date() })
-    .where(eq(schema.requestTemplates.id, template.id));
+  await db.transaction(async (tx) => {
+    await tx
+      .update(schema.requestTemplates)
+      .set({ archivedAt: template.archivedAt ?? new Date(), updatedAt: new Date() })
+      .where(eq(schema.requestTemplates.id, template.id));
+    await auditRequest(req, { action: 'template.deleted', targetType: 'template', targetId: template.id }, tx);
+  });
   res.json({ ok: true, archived: true });
 });
 

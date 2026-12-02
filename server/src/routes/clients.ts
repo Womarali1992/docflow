@@ -12,7 +12,7 @@ import { enqueueEmail } from '../jobs/mail.js';
 import { firmSignOff } from '../db/firms.js';
 import { activeAdvisorInFirm, announceReassignments, reassignClients } from '../workflow/assignment.js';
 import { NAME_MAX } from '../security/limits.js';
-import { auditRequest, hashedEmail } from '../db/audit.js';
+import { auditRequest, hashedEmail, ipOf } from '../db/audit.js';
 
 const router = asyncRouter();
 
@@ -229,22 +229,28 @@ router.patch('/:id', requireProvider, async (req, res) => {
   if (aum !== undefined) updates.aum = aum === null ? null : String(aum);
 
   try {
-    await db.update(schema.clients).set(updates).where(eq(schema.clients.id, req.params.id));
+    await db.transaction(async (tx) => {
+      const [before] = await tx.select().from(schema.clients).where(eq(schema.clients.id, existing.id)).for('update');
+      await tx.update(schema.clients).set(updates).where(eq(schema.clients.id, existing.id));
+      await auditRequest(req, {
+        action: 'client.edited', targetType: 'client', targetId: existing.id, clientId: existing.id,
+        meta: { fields: Object.keys(parsed.data) },
+      }, tx);
+
+      // The sign-in address determines where reset links go.
+      if (email !== undefined && normalizeEmail(email) !== before.emailNormalized) {
+        await auditRequest(req, {
+          action: 'client.email_changed',
+          targetType: 'client',
+          targetId: existing.id,
+          clientId: existing.id,
+          meta: { fromHash: hashedEmail(before.email), toHash: hashedEmail(email) },
+        }, tx);
+      }
+    });
   } catch (err) {
     if (isUniqueViolation(err)) return res.status(409).json(EMAIL_TAKEN);
     throw err;
-  }
-
-  // The sign-in address decides who receives the reset links, so moving it is
-  // on the record — hashed, like every address in the log (2026-10-28 audit).
-  if (email !== undefined && normalizeEmail(email) !== existing.emailNormalized) {
-    await auditRequest(req, {
-      action: 'client.email_changed',
-      targetType: 'client',
-      targetId: existing.id,
-      clientId: existing.id,
-      meta: { fromHash: hashedEmail(existing.email), toHash: hashedEmail(email) },
-    });
   }
 
   res.json(await loadClientRow(req.params.id, 'provider'));
@@ -286,7 +292,15 @@ router.post('/:id/password-reset', requireProvider, async (req, res) => {
     return res.status(409).json({ error: 'This client has not accepted an invitation yet. Send an invitation instead.', code: 'not_invited' });
   }
 
-  const { token, expiresAt } = await createPasswordReset('client', existing.id);
+  const { token, expiresAt } = await createPasswordReset('client', existing.id, undefined, {
+    action: 'client.reset_link_created',
+    targetType: 'client',
+    targetId: existing.id,
+    clientId: existing.id,
+    actorKind: 'provider',
+    actorId: req.auth!.sub,
+    ip: ipOf(req),
+  });
   const link = resetLink(token);
   const emailQueued = await enqueueEmail({
     template: 'password_reset',
