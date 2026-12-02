@@ -1,8 +1,26 @@
 # DocFlow audit and implementation plan
 
-Audited 7 September 2026 against Git HEAD `705cdbd`. This is an assessment and implementation plan; application fixes, deployment, and migration of the working database have not been performed.
+Audited 7 September 2026 against Git HEAD `705cdbd`. The original findings and evidence below describe that revision. Use the reconciliation and the linked ledgers for implementation and pilot status.
 
 **Recommendation: finish a focused hardening release before inviting real clients.** The application has substantial working functionality and useful authorization coverage. However, isolated probes reproduced authentication replay, upload concurrency, review-state, and upload-queue defects. Applying the pending contraction alone would not make this ready for a pilot.
+
+## Reconciliation against `audit-refactor`
+
+Reviewed 2 December 2026 against `696ee8c`. These commits are in the branch history. The [engineering audit ledger](AUDIT-REFACTOR-PLAN.md) tracks subsequent implementation and its draft PRs. The [pilot runbook](PILOT-RUNBOOK.md) records evidence from the pilot target.
+
+| September finding | Evidence in the branch | Remaining work |
+|---|---|---|
+| F1, file type detection | `700450f` upgraded the parser and bounded detection in a terminable worker. The server lockfile resolves `file-type` 22.0.2. | Recheck both dependency trees in R10. |
+| F2, TOTP replay | `700450f` uses an atomic update and tests concurrent consumption. R8 adds account-scoped throttling. | Exercise client sign-in and recovery on the pilot target. |
+| F3–F5, uploads and reviews | `1a6e34f` unifies publication and rejects stale reviews. `5e0ed6b` adds transactional upload registration and retry IDs. `e2b7afe` gives each attachment its own document. R1–R4 consolidate line state, decisions, archiving and closed-engagement behavior. | Exercise the full client flow on the pilot target. |
+| F6, client queue | `8889082` drains current queue state and adds orchestration tests. | Exercise desktop and phone uploads on the pilot target. |
+| F7, production perimeter | `700450f` adds the loopback API bind and validates production startup settings. The release configuration proxies HTML to Express and redacts request URIs in both Caddy outputs. The Windows development rehearsal checked HTML headers and redaction on successful and failed requests. | Verify the installed configuration, service bindings and LAN reachability on the target. |
+| F8, backup consistency | `601526c` uses one exported database snapshot for the dump and manifest inputs, checks retained bytes and verifies the recovery key. | Obtain three scheduled backup records and a clean-Windows restore using the pilot set. |
+| F9, updates | `15452f8` adds running-release evidence. The Windows updater prepares a reviewed commit in an isolated worktree. Local Windows preparation and synthetic recovery passed. | Rehearse service cutover and recovery across a restart on the authorized Windows host. |
+| F10, audit and deployment verification | R7 and R8 cover the outstanding application audit events. The Windows verification checks the API listener, release stamp, worker heartbeat and scanner signature age. CI was added by `b2e1c12`. | Verify physical service ACLs, the runtime database role and real scanner behavior on the pilot host. |
+| F11, failed uploads and jobs | `5e0ed6b` validates before document creation, commits required records together and adds an orphan report. `15452f8` adds job retry and worker status. | Verify worker operation on the target. |
+
+C5.4 and the later Firm Book migrations are present in source. The [Firm Book ledger](FIRM-BOOK-PLAN.md) records all 15 migrations applied to the development database on 29 October 2026. Pilot migration state and recovery evidence stay open until checked on the authorized installation. The September pre-contraction counts and restore reports describe development.
 
 ## What was checked
 
@@ -33,7 +51,7 @@ This does not substitute for the outstanding real-phone, keyboard, production Cl
 
 The record's four historical incidents are supported by the commits and relevant code changes. Preserve that section, but separate **historical evidence**, **currently verified state**, and **remaining work** throughout the page.
 
-## Current verification results
+## September verification results at `705cdbd`
 
 | Check | Result |
 |---|---|

@@ -29,8 +29,7 @@
 
   <depend>postgresql-x64-17</depend>
 
-  <startmode>Automatic</startmode>
-  <delayedAutoStart>true</delayedAutoStart>
+  <startmode>Manual</startmode>
 
   <log mode="roll-by-size">
     <sizeThreshold>10240</sizeThreshold>

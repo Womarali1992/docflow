@@ -27,15 +27,24 @@ host    all        all           ::1/128         scram-sha-256
 
 # --- Roles this expects (create them once, see the runbook) ------------------
 #
-#   docflow_app     owns the database; the API and worker connect as this.
-#   docflow_backup  login + pg_read_all_data; the nightly pg_dump uses it, so a
-#                   leaked backup credential cannot write anything.
+#   docflow_migrate owns the database and applies migrations during maintenance.
+#   docflow_app     API and worker use this role. It can read and write rows and
+#                   read migration state and back up data. It has no ownership or TRUNCATE.
 #
+#   CREATE ROLE docflow_migrate LOGIN PASSWORD '...';
 #   CREATE ROLE docflow_app LOGIN PASSWORD '...';
-#   CREATE DATABASE docflow OWNER docflow_app;
-#   CREATE ROLE docflow_backup LOGIN PASSWORD '...';
-#   GRANT pg_read_all_data TO docflow_backup;
+#   CREATE DATABASE docflow OWNER docflow_migrate;
 #
-# Both passwords go into a password manager, and docflow_app's also into
-# server\.env — which is why that file, and the config\ folder of every backup
-# set, must live on an encrypted volume.
+# In docflow, before migrating, as the database owner:
+#   ALTER DEFAULT PRIVILEGES IN SCHEMA public
+#     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO docflow_app;
+#
+# After the first migration (and after any restore, before accepting traffic):
+#   GRANT USAGE ON SCHEMA public, drizzle TO docflow_app;
+#   GRANT SELECT ON drizzle.__drizzle_migrations TO docflow_app;
+#   GRANT SELECT ON ALL SEQUENCES IN SCHEMA drizzle TO docflow_app;
+#   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO docflow_app;
+#   REVOKE UPDATE, DELETE, TRUNCATE ON public.audit_log FROM docflow_app;
+#
+# Only the runtime URL belongs in server\.env. Supply MIGRATION_DATABASE_URL
+# in the maintenance process from the password manager.

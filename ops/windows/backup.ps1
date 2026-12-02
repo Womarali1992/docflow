@@ -62,8 +62,8 @@ $serverDir = Join-Path $repo 'server'
 # Pre-C5.4 tree. Copied only while it exists; gone once the contraction is done.
 $uploadsSrc = Join-Path $serverDir 'uploads'
 $envFile = Join-Path $serverDir '.env'
-$destFull = [System.IO.Path]::GetFullPath($Dest)
-if ($destFull.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) {
+$destFull = Get-PlainPath $Dest
+if (Test-PathOverlap $destFull (Get-PlainPath $repo)) {
     throw "Backup destination must be outside the repository ($repo)"
 }
 
@@ -74,13 +74,11 @@ $pgDumpVersion = ((& $pgDump --version) -join ' ').Trim()
 $dotenv = Get-DotEnv $envFile
 if (-not $dotenv.ContainsKey('DATABASE_URL')) { throw "DATABASE_URL missing from $envFile" }
 $conn = ConvertFrom-DatabaseUrl $dotenv['DATABASE_URL']
+$dbEnv = @{ DATABASE_URL = $conn.Url }
 
 # Where document bytes actually live since C2.3. Dev defaults to server\.data.
-if ($dotenv.ContainsKey('DATA_ROOT') -and $dotenv['DATA_ROOT']) {
-    $dataRoot = [System.IO.Path]::GetFullPath((Join-Path $serverDir $dotenv['DATA_ROOT']))
-} else {
-    $dataRoot = Join-Path $serverDir '.data'
-}
+$dataRoot = Get-PlainPath (Get-DataRoot -ServerDir $serverDir -DotEnv $dotenv)
+if (Test-PathOverlap $destFull $dataRoot) { throw 'The backup destination overlaps live storage.' }
 $filesSrc = Join-Path $dataRoot 'files'
 
 Write-Log "DocFlow backup v3 (snapshot-consistent) -> $destFull"
@@ -101,7 +99,7 @@ try {
     $dumpPath = Join-Path $set 'db.dump'
     Write-Log "pg_dump -Fc --snapshot -> $dumpPath"
     $dumpResult = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\backup-dump.mjs') `
-        -Arguments @('--set', $set, '--started', $startedAt.ToUniversalTime().ToString('o'), '--pg-dump', $pgDump)
+        -Arguments @('--set', $set, '--started', $startedAt.ToUniversalTime().ToString('o'), '--pg-dump', $pgDump) -EnvVars $dbEnv
     $counts = $dumpResult.counts
     $dumpBytes = (Get-Item $dumpPath).Length
     $dumpSha = Get-Sha256 $dumpPath
@@ -158,7 +156,7 @@ try {
     #    bytes were deleted on purpose, between the two steps.
     Write-Log 'Building the manifest (npm run backup:manifest)'
     $manifestResult = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\manifest.mjs') `
-        -Arguments @('--set', $set, '--started', $startedAt.ToUniversalTime().ToString('o'), '--pg-dump-version', $pgDumpVersion) -IgnoreExitCode
+        -Arguments @('--set', $set, '--started', $startedAt.ToUniversalTime().ToString('o'), '--pg-dump-version', $pgDumpVersion) -EnvVars $dbEnv -IgnoreExitCode
     $manifestPath = Join-Path $set 'manifest.json'
     if (-not $manifestResult.ok) {
         throw "Manifest verification failed: $($manifestResult.fatal.Count) expected file(s) missing or altered - this set could NOT restore the system"
@@ -169,7 +167,8 @@ try {
     $cutoff = (Get-Date).Date.AddDays(-$Keep)
     $invariant = [System.Globalization.CultureInfo]::InvariantCulture
     foreach ($dir in @(Get-ChildItem $destFull -Directory)) {
-        if ($dir.Name -match '^(\d{4}-\d{2}-\d{2})(_\d{6})?(_FAILED)?$') {
+        if (-not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $dir.Name -match '^(\d{4}-\d{2}-\d{2})(_\d{6})?(_FAILED)?$') {
             $day = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd', $invariant)
             if ($day -lt $cutoff) {
                 Write-Log "Pruning $($dir.Name) (older than $Keep days)"
@@ -182,7 +181,7 @@ try {
     #    without anyone opening a drive. Bookkeeping never fails the backup.
     try {
         Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\record-backup.mjs') `
-            -Arguments @('--started', $startedAt.ToUniversalTime().ToString('o'), '--ok', '--manifest', $manifestPath) | Out-Null
+            -Arguments @('--started', $startedAt.ToUniversalTime().ToString('o'), '--ok', '--manifest', $manifestPath) -EnvVars $dbEnv | Out-Null
         Write-Log 'Recorded in backup_runs'
     } catch {
         Write-Log "WARNING: could not record the run in backup_runs: $($_.Exception.Message)"
@@ -201,7 +200,7 @@ try {
     # failure this table exists to make visible.
     try {
         Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\record-backup.mjs') `
-            -Arguments @('--started', $startedAt.ToUniversalTime().ToString('o'), '--error', $message) | Out-Null
+            -Arguments @('--started', $startedAt.ToUniversalTime().ToString('o'), '--error', $message) -EnvVars $dbEnv | Out-Null
     } catch {
         Write-Log 'WARNING: the failure could not be recorded in backup_runs either'
     }

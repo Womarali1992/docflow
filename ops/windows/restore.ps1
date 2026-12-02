@@ -25,31 +25,37 @@
 .PARAMETER Target
     Scratch database name (default docflow_restore).
 .PARAMETER RestoreTo
-    Folder that receives the restored document tree (default %USERPROFILE%\docflow-restore). Mirrored:
+    Fresh encrypted folder that receives the restored document tree.
     <RestoreTo>\files for versions (and <RestoreTo>\uploads for a pre-C5.4 set's legacy tree).
+.PARAMETER RecoveryEnv
+    Explicitly escrowed server.env for historical sets whose config is incomplete.
+.PARAMETER RestoreOwnerUrl
+    Migration owner connection used for recovery sets intended for promotion.
+    Defaults to MIGRATION_DATABASE_URL, or the installed role for scratch-only drills.
 .PARAMETER PgBin
     Folder containing pg_restore.exe (default: $env:PG_BIN or auto-detected).
 .PARAMETER AdminUrl
     Superuser connection string used to recreate the target (default: $env:PG_ADMIN_URL).
 
 .EXAMPLE
-    $env:PG_ADMIN_URL = 'postgres://postgres@localhost:5432/postgres'
-    powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 -From C:\Users\me\docflow-backups\2026-09-07
+    $env:PG_ADMIN_URL = 'postgres://postgres@127.0.0.1:5432/postgres'
+    powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 -From E:\docflow-backups\2026-09-07 -RestoreTo D:\docflow-restore-drill
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$From,
     [string]$Target = 'docflow_restore',
-    [string]$RestoreTo = '',
+    [Parameter(Mandatory = $true)][string]$RestoreTo,
     [string]$PgBin = '',
-    [string]$AdminUrl = ''
+    [string]$AdminUrl = '',
+    [string]$RecoveryEnv = '',
+    [string]$RestoreOwnerUrl = ''
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 
-if (-not $RestoreTo) { $RestoreTo = Join-Path $env:USERPROFILE 'docflow-restore' }
 if (-not $PgBin) { $PgBin = $env:PG_BIN }
 if (-not $AdminUrl) { $AdminUrl = $env:PG_ADMIN_URL }
 if ($Target -notmatch '^docflow_restore[a-z0-9_]*$') {
@@ -58,17 +64,37 @@ if ($Target -notmatch '^docflow_restore[a-z0-9_]*$') {
 
 $repo = Get-RepoRoot
 $serverDir = Join-Path $repo 'server'
+$dotenv = Get-DotEnv (Join-Path $serverDir '.env')
+$conn = ConvertFrom-DatabaseUrl $dotenv['DATABASE_URL']
+if (-not $RestoreOwnerUrl) { $RestoreOwnerUrl = $env:MIGRATION_DATABASE_URL }
+$owner = if ($RestoreOwnerUrl) { ConvertFrom-DatabaseUrl $RestoreOwnerUrl } else { $conn }
+if ($owner.Host -ne $conn.Host -or $owner.Port -ne $conn.Port) {
+    throw 'The restore owner connection must name the installed PostgreSQL server.'
+}
+if ($Target -eq $conn.Database) { throw 'The restore database must differ from the configured live database.' }
+if ($AdminUrl) {
+    $admin = ConvertFrom-DatabaseUrl $AdminUrl
+    if ($admin.Host -ne $conn.Host -or $admin.Port -ne $conn.Port) {
+        throw 'The administrator URL must name the same PostgreSQL server as the installation.'
+    }
+}
+$set = Get-PlainPath (Resolve-Path -LiteralPath $From).Path
+$liveRoot = Get-PlainPath (Get-DataRoot -ServerDir $serverDir -DotEnv $dotenv)
 # The restored DATA_ROOT. Storage keys start with "files/", so this is the root
 # they hang off - exactly as DATA_ROOT is on the live system.
-$restoreRoot = [System.IO.Path]::GetFullPath($RestoreTo)
+$restoreRoot = Get-PlainPath $RestoreTo
 $filesFull = Join-Path $restoreRoot 'files'
 $uploadsFull = Join-Path $restoreRoot 'uploads'
-if ($restoreRoot.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "RestoreTo must be outside the repository (it is mirrored, and the live document store lives there)"
+foreach ($protectedRoot in @((Get-PlainPath $repo), $liveRoot, $set)) {
+    if (Test-PathOverlap $restoreRoot $protectedRoot) {
+        throw "RestoreTo overlaps the installation, live storage or backup set: $restoreRoot"
+    }
+}
+if (Test-Path -LiteralPath $restoreRoot) {
+    throw 'RestoreTo must be a fresh directory.'
 }
 
 $startedAt = Get-Date
-$set = (Resolve-Path $From).Path
 $manifestPath = Join-Path $set 'manifest.json'
 if (-not (Test-Path $manifestPath)) { throw "No manifest.json in $set" }
 $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
@@ -115,22 +141,21 @@ if ($bad -gt 0) { throw "$bad file(s) in the backup set are missing or damaged" 
 Write-Log "  dump OK ($(Format-Bytes $manifest.dump.bytes)); $($manifestFiles.Count) version file(s) and $($manifestUploads.Count) legacy file(s) OK"
 
 # 2. Recreate the target database.
-$dotenv = Get-DotEnv (Join-Path $serverDir '.env')
-$conn = ConvertFrom-DatabaseUrl $dotenv['DATABASE_URL']
-$restoreUrl = Set-DatabaseName -Url $conn.Url -Name $Target
-$envVars = @{}
+$restoreUrl = Set-DatabaseName -Url $owner.Url -Name $Target
+$envVars = @{ DATABASE_URL = $conn.Url }
 if ($AdminUrl) { $envVars['PG_ADMIN_URL'] = $AdminUrl }
-Write-Log "Recreating database '$Target' (owner $($conn.User))"
-$createOut = Invoke-Node -Script (Join-Path $serverDir 'scripts\create-db.mjs') -Arguments @('--name', $Target, '--owner', $conn.User, '--drop') -EnvVars $envVars
+Write-Log "Recreating database '$Target' (owner $($owner.User))"
+if ($owner.User -eq $conn.User) { Write-Log 'Scratch drill uses the installed role. Use a separate migration owner for a promotable restore.' }
+$createOut = Invoke-Node -Script (Join-Path $serverDir 'scripts\create-db.mjs') -Arguments @('--name', $Target, '--owner', $owner.User, '--drop') -EnvVars $envVars
 foreach ($l in $createOut) { Write-Log "  $l" }
 
 # 3. pg_restore.
 $pgBinPath = Get-PgBin -Preferred $PgBin
 $pgRestore = Join-Path $pgBinPath 'pg_restore.exe'
 Write-Log "pg_restore into '$Target' on $($conn.Host):$($conn.Port)"
-$env:PGPASSWORD = $conn.Password
+$env:PGPASSWORD = $owner.Password
 try {
-    & $pgRestore -h $conn.Host -p $conn.Port -U $conn.User -d $Target --no-owner --no-privileges --single-transaction --exit-on-error $dumpPath
+    & $pgRestore -h $owner.Host -p $owner.Port -U $owner.User -d $Target --no-owner --no-privileges --single-transaction --exit-on-error $dumpPath
     if ($LASTEXITCODE -ne 0) { throw "pg_restore exited with $LASTEXITCODE" }
 } finally {
     Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
@@ -141,20 +166,20 @@ try {
 #    legacy tree beside it when restoring a set taken before C5.4.
 Write-Log "Mirroring document versions to $filesFull"
 New-Item -ItemType Directory -Force -Path $filesFull | Out-Null
-& robocopy (Join-Path $set 'files') $filesFull /MIR /R:2 /W:5 /NFL /NDL /NJH /NJS /NP | Out-Null
+& robocopy (Join-Path $set 'files') $filesFull /E /XJ /R:2 /W:5 /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy exited with $LASTEXITCODE (files)" }
 
 $uploadsSet = Join-Path $set 'uploads'
 if (Test-Path $uploadsSet) {
     Write-Log "Mirroring legacy uploads to $uploadsFull (pre-C5.4 set)"
     New-Item -ItemType Directory -Force -Path $uploadsFull | Out-Null
-    & robocopy $uploadsSet $uploadsFull /MIR /R:2 /W:5 /NFL /NDL /NJH /NJS /NP | Out-Null
+    & robocopy $uploadsSet $uploadsFull /E /XJ /R:2 /W:5 /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy exited with $LASTEXITCODE (uploads)" }
 }
 
 # 5. Row counts vs manifest.
 Write-Log 'Comparing row counts with the manifest'
-$restored = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\count.mjs') -Arguments @('--url', $restoreUrl)
+$restored = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\count.mjs') -EnvVars @{ DATABASE_URL = $restoreUrl }
 $rows = @()
 foreach ($p in $manifest.counts.tables.PSObject.Properties) {
     $got = $restored.tables.($p.Name)
@@ -169,8 +194,18 @@ if ($restored.migrations -ne $manifest.counts.migrations) { $failures += 'migrat
 
 # 6. File integrity against the restored database and the manifest.
 Write-Log 'Checking every stored file against the restored database and the manifest'
+$keyFile = if ($RecoveryEnv) { Get-PlainPath $RecoveryEnv } else { Join-Path $set 'config\server.env' }
+$keyConfig = if (Test-Path -LiteralPath $keyFile -PathType Leaf) { Get-DotEnv $keyFile } else { @{} }
+$keyEnvironment = @{
+    NODE_ENV = 'production'
+    DATABASE_URL = $restoreUrl
+    APP_ENCRYPTION_KEY = if ($keyConfig['APP_ENCRYPTION_KEY']) { $keyConfig['APP_ENCRYPTION_KEY'] } else { 'RECOVERY_KEY_MISSING' }
+}
+if ($RecoveryEnv) { Write-Log '  Recovery key source: explicit escrow file' }
+else { Write-Log '  Recovery key source: backup configuration' }
 $integrity = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\integrity.mjs') `
-    -Arguments @('--url', $restoreUrl, '--data-root', $restoreRoot, '--uploads', $uploadsFull, '--manifest', $manifestPath, '--check-key') -IgnoreExitCode
+    -Arguments @('--data-root', $restoreRoot, '--uploads', $uploadsFull, '--manifest', $manifestPath, '--check-key') `
+    -EnvVars $keyEnvironment -IgnoreExitCode
 # filesOk, not ok: a wrong encryption key fails the drill without saying anything
 # about whether the bytes came back, and the table should not blur the two.
 $rows += [pscustomobject]@{ item = 'versions verified'; manifest = $manifestFiles.Count; restored = $integrity.checkedVersions; ok = [bool]$integrity.filesOk }
@@ -188,6 +223,7 @@ elseif ($integrity.mfaKeyNote) { $keyText = $integrity.mfaKeyNote }
 $rows += [pscustomobject]@{ item = 'MFA secrets readable'; manifest = 'APP_ENCRYPTION_KEY'; restored = $keyText; ok = ($integrity.mfaKeyOk -ne $false) }
 if ($integrity.mfaKeyOk -eq $false) { $failures += $integrity.mfaKeyNote }
 if (-not $integrity.ok) {
+    $failures += 'integrity check failed'
     foreach ($m in @($integrity.missing)) { $failures += "missing $($m.kind) file $($m.path) ($($m.id))" }
     foreach ($m in @($integrity.mismatched)) { $failures += "$($m.path): $($m.reason)" }
 }

@@ -34,31 +34,23 @@
 | C5.1 | `feat(ux): empty/loading/error/offline states, focus, contrast, touch targets, keyboard pass` | SHIPPED 2026-09-07 |
 | C5.2 | `feat(ops): audit coverage, System status panel, backup v2 + backup_runs, integrity + restore drill scripts` | SHIPPED 2026-09-07 |
 | C5.3 | `chore(deploy): ops/windows — Caddyfile, WinSW services, Postgres/ClamAV config, firewall, install/update/verify scripts, runbook` | SHIPPED 2026-09-07 |
-| C5.4 | `chore(release): legacy columns, routes and the importer contracted; /overview removed; email uniqueness enforced` | **CODE SHIPPED 2026-09-07 — migration NOT YET APPLIED; release checks OUTSTANDING (user)** |
+| C5.4 | `chore(release): legacy columns, routes and the importer contracted; /overview removed; email uniqueness enforced` | **CODE SHIPPED 2026-09-07. Development migrated. Pilot migration state and release checks open.** |
 
 **C5.4's code half is done (2026-09-07). Its release-check half is NOT, and the program is not
 complete until it is.** The user chose to take the contraction first and run the checks afterwards;
 that reordering is recorded here because it is a departure from the plan as written, which had the
 checks gate the contraction.
 
-**`0008_contract` is written but has NOT been run against any database except `docflow_test`, which
-the test harness migrates from empty on every run.** The dev database is still at
-`0007_workflow_model`, still has all 18 legacy columns and the `presets` table, and
-`server/uploads` still holds its 5 files. The code in this commit therefore describes a shape no
-persistent database is in yet. That is deliberate and safe — the code reads and writes only workflow
-columns, which exist in both shapes — but it means **applying the migration is a separate, still
-outstanding step**, listed with the release checks below. Nothing here should be read as a record
-that the drop has happened.
+On 2 December 2026, the development database reported all 15 migrations applied through
+`0014_contract_provider_tenant`. This includes `0008_contract`. The firm installation requires
+its own migration, backup and restore evidence in [the pilot runbook](PILOT-RUNBOOK.md).
 
-**What is left, and only the user can do it** — on the firm PC or a staging Windows box, recorded in
-`docs/PILOT-RUNBOOK.md` with dates:
+Record these checks and their dates in `docs/PILOT-RUNBOOK.md` on the intended targets.
 
-0. **Actually run the contraction.** All four preconditions pass as of 2026-09-07, including
-   `npm run legacy:redundancy` (5/5, 0 orphans), so what is left is: a fresh backup,
-   `npm run db:migrate` to apply `0008_contract`, then `Remove-Item server\uploads -Recurse`. The
-   runbook has the exact sequence. Until this is done the migration exists only as a file, and the
-   guarantees the code assumes (`kind` NOT NULL, one client per address) are not enforced by any
-   persistent database.
+0. **Verify the pilot migration state.** If `0008_contract` is pending on a populated database,
+   check the target's legacy redundancy and counts, take a fresh backup, verify a restore and then
+   apply the migration in the runbook's order. Preserve the legacy tree until the retained files and
+   the running release have been verified.
 1. A client's whole journey — invitation → MFA → upload → correction → resubmission → download — on a
    desktop **and** on a phone, including **one file whose name is not plain ASCII** (see the
    Content-Disposition defect below).
@@ -157,9 +149,8 @@ directory, so a new file that forgets fails the suite rather than production. Mi
 safe: `makeAuthenticate` routes its own failures through `next(err)`. Express 5 does this natively,
 and when the pilot moves to it the helper can go.
 
-C5.3 notes: the deployment surface. Authored here, executed on the firm PC — this box is Windows 11
-**Home**, so BitLocker, WinSW, ClamAV and Caddy could not be exercised locally; everything that
-*could* be run here was.
+C5.3 design notes from 7 September 2026. Use the [pilot runbook](PILOT-RUNBOOK.md) for the current
+deployment procedure and the evidence recorded on each machine.
 
 - **`Caddyfile.example`** — TLS, HSTS, the SPA fallback, `/api` to `127.0.0.1:4000` with
   `X-Forwarded-Proto` and the real client IP, a 300 s proxy timeout (a 25 MB upload over a phone
@@ -190,8 +181,8 @@ C5.3 notes: the deployment surface. Authored here, executed on the firm PC — t
 - **`postgresql.conf.snippet` / `pg_hba.conf.example`** — `listen_addresses = localhost`,
   scram-sha-256 everywhere, **no `trust` line to forget**, IPv6 loopback included (Windows resolves
   `localhost` to `::1` first, and its absence looks exactly like a password problem), durability
-  settings marked do-not-tune, and the two roles (`docflow_app` owner, `docflow_backup` read-only for
-  `pg_dump`).
+  settings marked do-not-tune. The current role split is `docflow_migrate` for ownership and
+  migrations and `docflow_app` for the running application and backups.
 - **`clamd.conf.example` / `freshclam.conf.example`** — loopback socket, limits a little above the
   app's 25 MB so the scanner is never what rejects a legitimate file, `AlertEncrypted` so both layers
   agree about password-protected files, and the `# Example` line commented out in both (leaving it is
@@ -1195,53 +1186,39 @@ replaces with actions) · `DELETE /documents/:id` → archive (C2.2) · `POST /d
   `C:\docflow\services` (WinSW exes + xml + logs), `D:\docflow-data\{files,staging}` on the
   BitLocker data volume (`DATA_ROOT`), the PostgreSQL 17 data directory on the same volume,
   `C:\docflow\caddy\{Caddyfile,data,config}`.
-- **Accounts:** local user `docflow-svc` (non-admin) runs `docflow-api`, `docflow-worker` and
-  `caddy` (Windows lets non-admins bind 80/443). ACL: modify on `DATA_ROOT` and
-  `C:\docflow\caddy`, read on `C:\docflow\app`, nothing elsewhere. ClamAV services run as the
-  installer configures and read only staging.
+- **Accounts.** Each WinSW service has its own `NT SERVICE\<name>` virtual account. The API and
+  worker read the checkout and runtime configuration and can write to `DATA_ROOT`. Caddy can read
+  its own executable and configuration and write its data, configuration cache and logs. Verify
+  effective ACLs on the target.
 - **Services (WinSW):** `docflow-api.xml` (`node dist/index.js`, env from
   `C:\docflow\app\server\.env`, `<onfailure action="restart" delay="10 sec"/>`,
   `<log mode="roll-by-size">`), `docflow-worker.xml` (`node dist/worker.js`), `caddy.xml`
-  (`caddy run --config C:\docflow\caddy\Caddyfile`). `install.ps1` creates the user, ACLs,
-  services, firewall rules (inbound TCP 80/443 only), confirms `w32time` is running and synced,
-  then runs `verify.ps1`.
-- **Caddyfile:**
-  ```
-  docs.<firm-domain> {
-    encode gzip zstd
-    request_body { max_size 26MB }
-    header {
-      Strict-Transport-Security "max-age=31536000; includeSubDomains"
-      X-Frame-Options SAMEORIGIN
-    }
-    handle /api/* { reverse_proxy 127.0.0.1:4000 { header_up X-Forwarded-Proto https } }
-    handle { root * C:\docflow\app\dist ; try_files {path} /index.html ; file_server }
-  }
-  ```
-  Certificates via Let's Encrypt HTTP-01 / TLS-ALPN (needs public DNS and inbound 80/443
-  forwarded to the PC). Caddy's data dir must be writable by `docflow-svc`.
+  (`caddy run --config C:\docflow\caddy\Caddyfile`). `install.ps1` sets up ACLs, services,
+  the firewall and the backup task. Start the services and run strict verification using the
+  [install procedure](PILOT-RUNBOOK.md#install-order).
+- **Caddy.** Use the [example configuration](../ops/windows/Caddyfile.example). It proxies all
+  requests to the loopback API, which serves the HTML and its security headers. Caddy removes
+  request paths and headers from logs. Certificate issuance needs public DNS and inbound 80/443.
 - **PostgreSQL 17:** `listen_addresses = '127.0.0.1'`, `password_encryption = scram-sha-256`,
-  `pg_hba.conf` only `host all all 127.0.0.1/32 scram-sha-256`; roles `docflow_app` (db owner,
-  login) and `docflow_backup` (login, `pg_read_all_data`). Scripts resolve binaries via `PG_BIN`.
+  `pg_hba.conf` allows loopback using SCRAM. `docflow_migrate` owns the database and
+  `docflow_app` has runtime and backup privileges defined in `ops/windows/pg_hba.conf.example`.
+  Scripts resolve binaries via `PG_BIN`.
 - **ClamAV:** official Windows MSI; `clamd.conf`: `TCPSocket 3310`, `TCPAddr 127.0.0.1`,
   `MaxFileSize 30M`, `MaxScanSize 60M`, `StreamMaxLength 30M`, remove `Example`; `freshclam.conf`
   with `DatabaseMirror database.clamav.net`; `clamd --install`, `freshclam --install`; the first
   `freshclam` run needs internet. `GET /ops/status` reports PING and signature age (`VERSION`).
-- **Backups (`backup.ps1`; Task Scheduler nightly 02:00 as `docflow-svc`, "run whether user is
-  logged on or not"):** 1) `pg_dump -Fc` → `<dest>\<yyyy-mm-dd>\db.dump`; 2) `robocopy FILES_DIR
-  <dest>\files /E /XO /R:2 /W:5` (adds new immutable files, **never purges**); 3) copy `.env`,
-  Caddyfile, service xml → `<dest>\<day>\config\`; 4) `npm run backup:manifest -- <day-dir>` —
-  sha256 of `db.dump`, every storage key in the DB with size/sha256, verifies each exists under
-  `<dest>\files`, writes `manifest.json`; 5) prune day folders older than 30; 6) `npm run
-  backup:record` inserts `backup_runs`. `-Dest` selects drive A or the weekly offline drive B.
-  Order dump → files → manifest (R3).
-- **Restore (`restore.ps1 -From <day> -Target docflow_restore`):** create the DB, `pg_restore`,
+- **Backups.** Task Scheduler runs `backup.ps1` at 02:00 as SYSTEM. The dump and manifest inputs
+  use an exported database snapshot. The set contains version files, remaining legacy uploads,
+  `server.env` and the migration journal. The script writes the manifest after validating
+  referenced files, records the result in `backup_runs`, and prunes old sets. `-Dest` selects the
+  encrypted scheduled or offline drive.
+- **Restore (`restore.ps1 -From <day> -Target docflow_restore -RestoreTo <fresh-encrypted-directory>`):** create the DB, `pg_restore`,
   copy `files`, run `npm run integrity` (every `clean` version's file exists and sha256 matches;
   prints counts vs manifest). Drill before launch on a clean Windows machine; target ≤ 4 h
   restore, ≤ 24 h data loss.
-- **Update (`update.ps1`):** `git pull` on `main` → `npm ci` (root + server) → build both →
-  `npm run db:migrate` → restart `docflow-api`, `docflow-worker` → `verify.ps1` (health, clamd
-  ping, disk free, certificate expiry).
+- **Update (`update.ps1`):** prepare a pinned `origin/main` revision on the Windows host. Use
+  the installed service, backup, private candidate verification and recovery procedures in
+  [the pilot runbook](PILOT-RUNBOOK.md).
 - **Ops panel (`/settings/system`, C5.2):** storage free/used on `DATA_ROOT`, clamd reachable +
   signatures updated at, last successful backup (from `backup_runs`), failed/stuck jobs, active
   sessions.
@@ -1450,15 +1427,17 @@ unique index on `clients.emailNormalized` (fails if duplicates remain — resolv
 
 ## Release checks (pilot gate, C5.4) — [A] = automated in `npm test`
 
-**Automated checks: ALL GREEN.** Baseline before the contraction (2026-09-07, at `be4a06a`):
+**Historical automated baseline.** Before the contraction (2026-09-07, at `be4a06a`):
 **684 tests / 17 files** in 11.2 minutes — the 678/16 recorded earlier was measured at `0eb75f1`,
 before `filename.test.ts` landed. Re-run after the contraction: see the C5.4 note in the ledger.
 Plus 30 frontend tests, root typecheck / lint (0 errors, 9 inherited warnings) / build clean.
 That is every `[A]` line below.
 
-**The manual checks below are the ones still outstanding**, and they are what stands between this
-and a finished pilot. The contraction was taken first at the user's direction; that does not
-discharge them.
+The development database has since reached all 15 migrations. The pilot target still needs its
+own migration inspection and recovery evidence. The [audit ledger](AUDIT-REFACTOR-PLAN.md)
+records the current local test runs. The [runbook](PILOT-RUNBOOK.md) records the isolated Windows
+build and recovery exercises. Pilot admission requires the target checks below and strict
+production verification of the approved release.
 
 - [ ] A client completes invitation → MFA setup → upload → correction → resubmission →
       final-document download on desktop and on a phone (manual, recorded in the runbook).

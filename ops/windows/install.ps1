@@ -4,9 +4,8 @@
     firewall and scheduled backup (C5.3).
 
 .DESCRIPTION
-    Run ONCE, elevated, on the machine that will host the pilot. It is
-    idempotent — running it again repairs what has drifted rather than
-    duplicating anything.
+    Run once, elevated, on the new pilot machine. Use update.ps1 for an
+    installation whose services are already registered.
 
     What it does NOT do, on purpose, because each needs a human decision:
       * install PostgreSQL, Node, ClamAV or Caddy (see the runbook's
@@ -24,15 +23,12 @@
       <DataRoot>            documents and staging - on the encrypted volume,
                             writable by the service account and nobody else
 
-    The account: docflow-svc, a local non-administrator. Everything that faces
-    the network runs as it, and it can write to exactly two places.
+    Each WinSW service uses a separate Windows virtual service account.
 
 .PARAMETER DataRoot
     Where documents live. Should be on the BitLocker-encrypted data volume.
 .PARAMETER BackupDest
     Where nightly backups are written (drive A).
-.PARAMETER ServiceUser
-    Local account name to create/use (default docflow-svc).
 .PARAMETER SkipServices
     Prepare everything but do not install the Windows services (useful for a dry run).
 
@@ -43,7 +39,6 @@
 param(
     [string]$DataRoot = 'D:\docflow-data',
     [string]$BackupDest = 'E:\docflow-backups',
-    [string]$ServiceUser = 'docflow-svc',
     [switch]$SkipServices
 )
 
@@ -61,6 +56,30 @@ $appRoot = 'C:\docflow'
 $servicesDir = Join-Path $appRoot 'services'
 $caddyDir = Join-Path $appRoot 'caddy'
 $logsDir = Join-Path $servicesDir 'logs'
+
+if ((Get-PlainPath $repo) -ne (Join-Path $appRoot 'app')) { throw 'Install from C:\docflow\app.' }
+foreach ($name in 'docflow-api', 'docflow-worker', 'caddy') {
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+        throw "Service $name is already registered. Use the update or recovery runbook."
+    }
+}
+$DataRoot = Get-PlainPath $DataRoot
+$BackupDest = Get-PlainPath $BackupDest
+if ((Test-PathOverlap $DataRoot $repo) -or (Test-PathOverlap $BackupDest $repo) -or
+    (Test-PathOverlap $DataRoot $BackupDest)) {
+    throw 'The checkout, live storage and backup destination must be separate directories.'
+}
+foreach ($privateRoot in @($DataRoot, $BackupDest)) {
+    if ($privateRoot.TrimEnd('\') -eq [IO.Path]::GetPathRoot($privateRoot).TrimEnd('\')) {
+        throw 'Use a dedicated directory rather than the root of a drive.'
+    }
+}
+$localChanges = & git -C $repo status --porcelain
+if ($LASTEXITCODE -ne 0 -or $localChanges) { throw 'Install from a clean release checkout.' }
+& git -C $repo fetch origin '+refs/heads/main:refs/remotes/origin/main'
+if ($LASTEXITCODE -ne 0) { throw 'Could not verify the production branch.' }
+& git -C $repo merge-base --is-ancestor HEAD refs/remotes/origin/main
+if ($LASTEXITCODE -ne 0) { throw 'Install a reviewed release already on origin/main.' }
 
 Write-Log "Installing DocFlow from $repo"
 
@@ -82,28 +101,9 @@ if ($edition -notmatch 'Pro|Enterprise|Education|Server') {
     Write-Log '  WARNING: BitLocker needs Windows Pro or better. On Home, the data volume cannot be encrypted - see the runbook.'
 }
 
-# --- 2. The service account -------------------------------------------------
-$existing = Get-LocalUser -Name $ServiceUser -ErrorAction SilentlyContinue
-if (-not $existing) {
-    # A password nobody types: the account is only ever used by the service
-    # manager, and it is not a member of any group that can log in.
-    Add-Type -AssemblyName System.Web
-    $password = [System.Web.Security.Membership]::GeneratePassword(32, 8)
-    $secure = ConvertTo-SecureString $password -AsPlainText -Force
-    New-LocalUser -Name $ServiceUser -Password $secure -FullName 'DocFlow service account' `
-        -Description 'Runs docflow-api, docflow-worker and caddy. Not an administrator.' `
-        -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
-    Write-Log "Created local account '$ServiceUser'"
-    Write-Log "  Its password is set and immediately forgotten. WinSW is configured to run as this"
-    Write-Log "  account with 'Log on as a service'; if a service ever needs re-registering, reset"
-    Write-Log "  the password from Computer Management rather than trying to recover this one."
-    $script:generatedPassword = $password
-} else {
-    Write-Log "Local account '$ServiceUser' already exists"
-}
-
 # --- 3. Folders and ACLs ----------------------------------------------------
-foreach ($dir in @($appRoot, $servicesDir, $caddyDir, $logsDir, $DataRoot, (Join-Path $DataRoot 'files'), (Join-Path $DataRoot 'staging'), $BackupDest)) {
+$caddyWriteDirs = @('data', 'config', 'logs') | ForEach-Object { Join-Path $caddyDir $_ }
+foreach ($dir in @($appRoot, $servicesDir, $caddyDir, $logsDir, $DataRoot, (Join-Path $DataRoot 'files'), (Join-Path $DataRoot 'staging'), $BackupDest) + $caddyWriteDirs) {
     if (-not (Test-Path $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         Write-Log "Created $dir"
@@ -111,20 +111,22 @@ foreach ($dir in @($appRoot, $servicesDir, $caddyDir, $logsDir, $DataRoot, (Join
 }
 
 function Grant-Access {
-    param([string]$Path, [string]$Rights)
-    # /grant:r replaces this identity's entry rather than adding a second one,
-    # so running the installer twice cannot accumulate permissions.
-    & icacls $Path /grant:r "${ServiceUser}:(OI)(CI)$Rights" /T /C /Q | Out-Null
+    param([string]$Path, [string]$Account, [string]$Rights)
+    $entry = if ((Get-Item -LiteralPath $Path).PSIsContainer) { '{0}:(OI)(CI){1}' -f $Account, $Rights }
+        else { '{0}:{1}' -f $Account, $Rights }
+    & icacls $Path /grant:r $entry /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
-    Write-Log "  $Rights on $Path"
 }
 
-Write-Log "Permissions for $ServiceUser"
-Grant-Access -Path $DataRoot -Rights 'M'      # documents: read and write
-Grant-Access -Path $caddyDir -Rights 'M'      # certificates: Caddy writes here
-Grant-Access -Path $logsDir -Rights 'M'       # service logs
-Grant-Access -Path $repo -Rights 'RX'         # the code: read and execute only
-Write-Log "  (the backup destination stays administrator-only: the scheduled task runs elevated)"
+function Protect-PrivatePath {
+    param([string]$Path)
+    Grant-Access $Path '*S-1-5-18' 'F'
+    Grant-Access $Path '*S-1-5-32-544' 'F'
+    & icacls $Path /inheritance:r /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not remove inherited access to $Path" }
+    & icacls $Path /remove:g '*S-1-1-0' '*S-1-5-11' '*S-1-5-32-545' /T /L /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not remove broad access to $Path" }
+}
 
 # --- 4. The app itself ------------------------------------------------------
 Write-Log 'Building the app (npm ci + build, root and server)'
@@ -165,17 +167,25 @@ if ($SkipServices) {
         $exe = Join-Path $servicesDir "$svc.exe"
         Copy-Item $winsw $exe -Force
         Copy-Item (Join-Path $PSScriptRoot "$svc.xml") (Join-Path $servicesDir "$svc.xml") -Force
-        $installed = Get-Service -Name $svc -ErrorAction SilentlyContinue
-        if ($installed) {
-            Write-Log "Service '$svc' already installed - refreshing its definition"
-            & $exe stop | Out-Null
-            & $exe uninstall | Out-Null
-            Start-Sleep -Seconds 2
-        }
         & $exe install
         if ($LASTEXITCODE -ne 0) { throw "WinSW install failed for $svc" }
+        & sc.exe config $svc 'obj=' "NT SERVICE\$svc" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not configure the virtual account for $svc" }
         Write-Log "Installed service '$svc'"
     }
+    foreach ($privatePath in @($DataRoot, $BackupDest, $envFile, $caddyDir, $logsDir)) {
+        Protect-PrivatePath $privatePath
+    }
+    foreach ($svc in 'docflow-api', 'docflow-worker') {
+        $identity = "NT SERVICE\$svc"
+        Grant-Access $repo $identity 'RX'
+        Grant-Access $envFile $identity 'R'
+        Grant-Access $DataRoot $identity 'M'
+        Grant-Access $logsDir $identity 'M'
+    }
+    Grant-Access $caddyDir 'NT SERVICE\caddy' 'RX'
+    foreach ($dir in $caddyWriteDirs) { Grant-Access $dir 'NT SERVICE\caddy' 'M' }
+    Grant-Access $logsDir 'NT SERVICE\caddy' 'M'
     Write-Log 'Services installed but NOT started: check server\.env and the Caddyfile first, then:'
     Write-Log '  Start-Service docflow-api, docflow-worker, caddy'
 }
@@ -208,10 +218,5 @@ Write-Log '  1. Edit server\.env (database, secrets, DATA_ROOT, TRUST_PROXY=1, F
 Write-Log '  2. Create the database and run migrations:  cd server; npm run db:migrate'
 Write-Log '  3. Copy Caddyfile.example to C:\docflow\caddy\Caddyfile and put the real hostname in it'
 Write-Log '  4. Start-Service docflow-api, docflow-worker, caddy'
-Write-Log '  5. ops\windows\verify.ps1 -HostName docs.<firm>.com'
+Write-Log '  5. Take the first backup, then run ops\windows\verify.ps1 -HostName docs.<firm>.com -StrictProduction'
 Write-Log '  6. Create the first advisor:  cd server; npm run admin -- create-advisor --email ... --name "..."'
-if ($script:generatedPassword) {
-    Write-Log ''
-    Write-Log "The service account password was generated and not stored anywhere. If WinSW asks for it,"
-    Write-Log "reset it in Computer Management instead of looking for it."
-}

@@ -3,13 +3,27 @@
 # Copy to C:\docflow\caddy\Caddyfile, replace docs.example.com with the firm's
 # hostname, and reload:  caddy reload --config C:\docflow\caddy\Caddyfile
 #
-# Caddy terminates TLS and serves the built frontend; the API and the worker
-# listen on loopback only and are never reachable from the network. That is the
-# whole shape of the deployment: one public port pair, two private processes.
+# Caddy terminates TLS. The loopback API serves both the built frontend
+# (SERVE_STATIC=1) and the API, with their respective browser policies.
 #
 # Certificates come from Let's Encrypt over HTTP-01 / TLS-ALPN, which needs
 # public DNS pointing at this machine and ports 80 and 443 forwarded to it.
 # Caddy renews on its own; nothing to remember.
+
+{
+	# Proxy failures go to the runtime log rather than the site access log.
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request delete
+				headers delete
+				resp_headers delete
+			}
+		}
+	}
+}
 
 docs.example.com {
 	encode gzip zstd
@@ -26,39 +40,34 @@ docs.example.com {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Frame-Options SAMEORIGIN
 		X-Content-Type-Options nosniff
-		Referrer-Policy strict-origin-when-cross-origin
+		Referrer-Policy no-referrer
 		# The app sends its own CSP; nothing here should add a second one.
 		-Server
 	}
 
-	handle /api/* {
-		reverse_proxy 127.0.0.1:4000 {
-			# The app reads the real client IP from this (TRUST_PROXY=1), and
-			# writes it into the session and audit rows.
-			header_up X-Forwarded-Proto https
-			header_up X-Real-IP {remote_host}
-			# A 25 MB upload over a phone connection takes longer than a page load.
-			transport http {
-				read_timeout 300s
-				write_timeout 300s
-			}
+	reverse_proxy 127.0.0.1:4000 {
+		# Caddy sets X-Forwarded-For and X-Forwarded-Proto. Express trusts
+		# this one local hop (TRUST_PROXY=1).
+		transport http {
+			read_timeout 300s
+			write_timeout 300s
 		}
-	}
-
-	handle {
-		root * C:\docflow\app\dist
-		# Single-page app: every unknown path is a route, not a 404.
-		try_files {path} /index.html
-		file_server
 	}
 
 	log {
-		output file C:\docflow\caddy\access.log {
+		output file C:\docflow\caddy\logs\access.log {
 			roll_size 10MB
 			roll_keep 5
 		}
-		# Request URLs can carry a document id; keep them off the shared log format.
-		format json
+		# Invitation and reset tokens can appear in paths, queries or headers.
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+				resp_headers delete
+			}
+		}
 	}
 }
 
