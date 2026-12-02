@@ -959,7 +959,7 @@ describe('2026-11-11 audit: what a caller can name', () => {
     fx = await seedFixture();
   });
 
-  it.fails('F4 (R9): a client’s activity feed holds only what they did themselves', async () => {
+  it('F4 (R9): a client’s activity feed holds only what they did themselves', async () => {
     const advisor = await loginAs(fx, 'provider1');
     const draft = Buffer.concat([PDF_BYTES, Buffer.from('\n% a draft not yet shared\n')]);
     const up = await request(app)
@@ -977,19 +977,24 @@ describe('2026-11-11 audit: what a caller can name', () => {
     }
   });
 
-  it.fails('F10 (R9): a malformed id in the path answers 404', async () => {
+  it('F10 (R9): a malformed id in the path answers 404', async () => {
     const advisor = await loginAs(fx, 'provider1');
     expect((await request(app).get('/api/clients/not-a-uuid').set('Cookie', advisor)).status).toBe(404);
     expect((await request(app).post('/api/clients/not-a-uuid/deactivate').set('Cookie', advisor)).status).toBe(404);
+    expect((await request(app).get(`/api/documents/${fx.client1a.upload}/versions/not-a-uuid`).set('Cookie', advisor)).status).toBe(404);
   });
 
-  it.fails('F10 (R9): a malformed id in the query answers 400 bad_id', async () => {
+  it('F10 (R9): a malformed id in the query answers 400 bad_id', async () => {
     const advisor = await loginAs(fx, 'provider1');
     for (const url of [
       '/api/messages?clientId=abc',
       `/api/messages?clientId=${fx.client1a.id}&documentId=abc`,
       '/api/engagements?clientId=abc',
       '/api/activities?clientId=abc',
+      '/api/documents?engagementId=abc',
+      '/api/documents?clientId=abc',
+      '/api/search?q=receipt&clientId=abc',
+      `/api/messages?clientId=${fx.client1a.id}&clientId=${fx.client1a.id}`,
     ]) {
       const res = await request(app).get(url).set('Cookie', advisor);
       expect(res.status, url).toBe(400);
@@ -997,7 +1002,7 @@ describe('2026-11-11 audit: what a caller can name', () => {
     }
   });
 
-  it.fails('F10 (R9): a limit that is not a number falls back to fifty', async () => {
+  it('F10 (R9): a limit that is not a number falls back to fifty', async () => {
     const advisor = await loginAs(fx, 'provider1');
     await db.insert(schema.activities).values(
       Array.from({ length: 60 }, (_, i) => ({
@@ -1012,16 +1017,22 @@ describe('2026-11-11 audit: what a caller can name', () => {
     );
     const res = await request(app).get('/api/activities?limit=abc').set('Cookie', advisor);
     expect(res.status).toBe(200);
-    // Today NaN reaches drizzle, which drops the LIMIT clause: every row, past the 200 cap.
     expect(res.body).toHaveLength(50);
   });
 
-  it.fails('F11 (R9): a message cannot be pinned to a file outside its own thread', async () => {
+  it('F11 (R9): a message cannot be pinned to a file outside its own thread', async () => {
     const client = await loginAs(fx, 'client1a');
-    for (const documentId of [fx.client2a.upload, fx.client1b.upload]) {
+    await db.update(schema.documents).set({ sharedAt: null }).where(eq(schema.documents.id, fx.client1a.deliverable));
+    for (const documentId of [fx.client2a.upload, fx.client1b.upload, fx.client1a.deliverable]) {
       const res = await request(app).post('/api/messages').set('Cookie', client).send({ content: 'about this file', documentId });
       expect(res.status, documentId).toBe(404);
+      const read = await request(app).patch('/api/messages/read').set('Cookie', client).send({ documentId });
+      expect(read.status, documentId).toBe(404);
     }
+    const advisor = await loginAs(fx, 'provider1');
+    const otherThread = { clientId: fx.client1a.id, documentId: fx.client1b.upload };
+    expect((await request(app).post('/api/messages').set('Cookie', advisor).send({ ...otherThread, content: 'about this file' })).status).toBe(404);
+    expect((await request(app).patch('/api/messages/read').set('Cookie', advisor).send(otherThread)).status).toBe(404);
     const stored = await db.select().from(schema.messages).where(eq(schema.messages.clientId, fx.client1a.id));
     expect(stored.filter((m) => m.content === 'about this file')).toEqual([]);
   });

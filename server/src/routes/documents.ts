@@ -29,7 +29,7 @@ import { recordActivity } from '../db/activity-log.js';
 import { auditRequest } from '../db/audit.js';
 import { serializeDocument, serializeDocumentWithDecision, serializeReview } from './serialize.js';
 import { notify, notifyAdvisors } from '../notify.js';
-import { advisorOnly, badRequest, clientOnly, findDocument, findEngagement, findRequest, isId, notFound, requireOpenEngagement } from './scope.js';
+import { advisorOnly, badRequest, clientOnly, findClient, findDocument, findEngagement, findRequest, isId, notFound, queryId, requireOpenEngagement } from './scope.js';
 import { lockDocument, refusalBody } from '../workflow/publish.js';
 import { announceDecision, latestDecisions, recordDecision, type Decision, type DecisionSubject } from '../workflow/decisions.js';
 import { reviveLine, settleLine } from '../workflow/line-status.js';
@@ -66,6 +66,10 @@ async function loadForAdvisor(req: Request, res: Response): Promise<Document | n
 router.get('/', async (req, res) => {
   const auth = req.auth!;
   const q = req.query as Record<string, string | undefined>;
+  const clientId = queryId(req, res, 'clientId');
+  if (clientId === null) return;
+  const engagementId = queryId(req, res, 'engagementId');
+  if (engagementId === null) return;
 
   const conditions =
     auth.kind === 'provider'
@@ -76,8 +80,8 @@ router.get('/', async (req, res) => {
           or(eq(schema.documents.kind, 'client_upload'), isNotNull(schema.documents.sharedAt))!,
         ];
 
-  if (auth.kind === 'provider' && q.clientId && isId(q.clientId)) conditions.push(eq(schema.documents.clientId, q.clientId));
-  if (q.engagementId && isId(q.engagementId)) conditions.push(eq(schema.documents.engagementId, q.engagementId));
+  if (auth.kind === 'provider' && clientId) conditions.push(eq(schema.documents.clientId, clientId));
+  if (engagementId) conditions.push(eq(schema.documents.engagementId, engagementId));
   if (q.kind === 'client_upload' || q.kind === 'deliverable' || q.kind === 'imported') {
     conditions.push(eq(schema.documents.kind, q.kind));
   }
@@ -425,12 +429,7 @@ router.post('/', async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
   const data = parsed.data;
 
-  if (auth.kind === 'provider') {
-    const [c] = await db.select().from(schema.clients).where(eq(schema.clients.id, data.clientId));
-    if (!c || c.firmId !== auth.firmId) return notFound(res);
-  } else if (data.clientId !== auth.sub) {
-    return notFound(res);
-  }
+  if (!(await findClient(auth, data.clientId))) return notFound(res);
 
   let engagementId: string | null = null;
   if (data.engagementId) {

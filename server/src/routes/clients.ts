@@ -1,9 +1,8 @@
-import { type Request, type Response } from 'express';
 import { asyncRouter } from './async-router.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, schema } from '../db/client.js';
-import { authenticate, requireProvider } from '../middleware/auth.js';
+import { authenticate, requireProvider, type AuthPayload } from '../middleware/auth.js';
 import { revokeAllSessions } from '../auth/sessions.js';
 import { createInvitation, dropUnusedInvitations, invitationLink } from '../auth/invitations.js';
 import { normalizeEmail } from '../auth/email.js';
@@ -13,6 +12,7 @@ import { firmSignOff } from '../db/firms.js';
 import { activeAdvisorInFirm, announceReassignments, reassignClients } from '../workflow/assignment.js';
 import { NAME_MAX } from '../security/limits.js';
 import { auditRequest, hashedEmail, ipOf } from '../db/audit.js';
+import { clientScope, findClient, notFound } from './scope.js';
 
 const router = asyncRouter();
 
@@ -87,19 +87,12 @@ function clientColumns(viewerKind: 'provider' | 'client') {
   };
 }
 
-async function loadClientRow(id: string, viewerKind: 'provider' | 'client') {
-  const [client] = await db.select(clientColumns(viewerKind)).from(schema.clients).where(eq(schema.clients.id, id));
+async function loadClientRow(id: string, auth: AuthPayload) {
+  const where = clientScope(auth, id);
+  if (!where) return null;
+  const [client] = await db.select(clientColumns(auth.kind)).from(schema.clients).where(where);
   return client ?? null;
 }
-
-/** A client of the advisor's firm, or null (the caller answers 404 — out-of-scope ids look missing). */
-async function ownClient(req: Request, id: string) {
-  const [existing] = await db.select().from(schema.clients).where(eq(schema.clients.id, id));
-  if (!existing || existing.firmId !== req.auth!.firmId) return null;
-  return existing;
-}
-
-const notFound = (res: Response) => res.status(404).json({ error: 'Not found' });
 
 router.get('/', requireProvider, async (req, res) => {
   const list = await db
@@ -111,13 +104,8 @@ router.get('/', requireProvider, async (req, res) => {
 
 router.get('/:id', async (req, res) => {
   const auth = req.auth!;
-  const client = await loadClientRow(req.params.id, auth.kind);
+  const client = await loadClientRow(req.params.id, auth);
   if (!client) return notFound(res);
-
-  // An advisor sees their firm's clients; a client sees only themselves.
-  // Out-of-scope ids are indistinguishable from missing ones.
-  if (auth.kind === 'provider' && client.firmId !== auth.firmId) return notFound(res);
-  if (auth.kind === 'client' && client.id !== auth.sub) return notFound(res);
   res.json(client);
 });
 
@@ -198,7 +186,7 @@ router.post('/', requireProvider, async (req, res) => {
     // The address is hashed: an audit log is not a place to keep contact details.
     meta: { emailHash: hashedEmail(email) },
   });
-  res.status(201).json(await loadClientRow(created.id, 'provider'));
+  res.status(201).json(await loadClientRow(created.id, req.auth!));
 });
 
 const updateClientSchema = z.object({
@@ -212,7 +200,7 @@ router.patch('/:id', requireProvider, async (req, res) => {
   const parsed = updateClientSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
 
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
 
   const { name, email, plan, aum } = parsed.data;
@@ -253,7 +241,7 @@ router.patch('/:id', requireProvider, async (req, res) => {
     throw err;
   }
 
-  res.json(await loadClientRow(req.params.id, 'provider'));
+  res.json(await loadClientRow(req.params.id, req.auth!));
 });
 
 const DEACTIVATED = { error: 'This client is deactivated. Reactivate them first.', code: 'deactivated' };
@@ -261,7 +249,7 @@ const DEACTIVATED = { error: 'This client is deactivated. Reactivate them first.
 /* A fresh invitation link (replaces any unused one). The email is queued when a mail
    server is configured; the link comes back either way so onboarding never depends on it. */
 router.post('/:id/invitations', requireProvider, async (req, res) => {
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
   if (existing.deactivatedAt) return res.status(409).json(DEACTIVATED);
 
@@ -285,7 +273,7 @@ router.post('/:id/invitations', requireProvider, async (req, res) => {
 
 /* A copy-link password reset for a client who already has a password (otherwise: invite them). */
 router.post('/:id/password-reset', requireProvider, async (req, res) => {
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
   if (existing.deactivatedAt) return res.status(409).json(DEACTIVATED);
   if (!existing.passwordHash) {
@@ -323,7 +311,7 @@ router.post('/:id/password-reset', requireProvider, async (req, res) => {
  * would try to talk their way through.
  */
 router.post('/:id/mfa-reset', requireProvider, async (req, res) => {
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
   if (existing.deactivatedAt) return res.status(409).json(DEACTIVATED);
 
@@ -348,7 +336,7 @@ router.post('/:id/mfa-reset', requireProvider, async (req, res) => {
 
 /* Reversible: sign-in refused, every session ended, pending invitations dropped. Data untouched. */
 router.post('/:id/deactivate', requireProvider, async (req, res) => {
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
 
   if (!existing.deactivatedAt) {
@@ -364,7 +352,7 @@ router.post('/:id/deactivate', requireProvider, async (req, res) => {
     clientId: existing.id,
     meta: { sessionsRevoked: revoked },
   });
-  res.json(await loadClientRow(existing.id, 'provider'));
+  res.json(await loadClientRow(existing.id, req.auth!));
 });
 
 const assignSchema = z.object({ advisorId: z.string().uuid().nullable() });
@@ -379,7 +367,7 @@ router.post('/:id/assign', requireProvider, async (req, res) => {
   const auth = req.auth!;
   const parsed = assignSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
   const { advisorId } = parsed.data;
   if (advisorId && !(await activeAdvisorInFirm(auth.firmId, advisorId))) return res.status(400).json(NOT_IN_FIRM);
@@ -388,11 +376,11 @@ router.post('/:id/assign', requireProvider, async (req, res) => {
     reassignClients(tx, req, { firmId: auth.firmId, clientIds: [existing.id], toId: advisorId, reason: 'assigned' })
   );
   await announceReassignments(moves, { firmId: auth.firmId, kind: 'provider', id: auth.sub, name: auth.name });
-  res.json(await loadClientRow(existing.id, 'provider'));
+  res.json(await loadClientRow(existing.id, req.auth!));
 });
 
 router.post('/:id/reactivate', requireProvider, async (req, res) => {
-  const existing = await ownClient(req, req.params.id);
+  const existing = await findClient(req.auth!, req.params.id);
   if (!existing) return notFound(res);
 
   if (existing.deactivatedAt) {
@@ -404,7 +392,7 @@ router.post('/:id/reactivate', requireProvider, async (req, res) => {
     targetId: existing.id,
     clientId: existing.id,
   });
-  res.json(await loadClientRow(existing.id, 'provider'));
+  res.json(await loadClientRow(existing.id, req.auth!));
 });
 
 export default router;

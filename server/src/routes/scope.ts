@@ -12,8 +12,8 @@
  *   - an advisor sees every row of their own firm, whoever the client is
  *     assigned to: assignment decides who is told, never who may look.
  */
-import type { Response } from 'express';
-import { eq } from 'drizzle-orm';
+import type { Request, Response } from 'express';
+import { and, eq, isNotNull, isNull, ne, or } from 'drizzle-orm';
 import { db, schema } from '../db/client.js';
 import type { AuthPayload } from '../middleware/auth.js';
 import type { Document, DocumentVersion, Engagement, Request as RequestRow, RequestTemplate } from '../db/schema.js';
@@ -78,6 +78,14 @@ export function isId(value: unknown): value is string {
   return typeof value === 'string' && UUID_RE.test(value);
 }
 
+/** Returns undefined when omitted, or null after answering for an invalid ID. */
+export function queryId(req: Request, res: Response, name: 'clientId' | 'documentId' | 'engagementId'): string | undefined | null {
+  const value = req.query[name];
+  if (value === undefined || isId(value)) return value;
+  badRequest(res, `${name} must be a valid ID.`, 'bad_id');
+  return null;
+}
+
 export async function findEngagement(auth: AuthPayload, id: string): Promise<Engagement | null> {
   if (!isId(id)) return null;
   const [row] = await db.select().from(schema.engagements).where(eq(schema.engagements.id, id));
@@ -101,14 +109,19 @@ export async function findRequest(auth: AuthPayload, id: string): Promise<Reques
  * that has not been shared does not exist as far as the client is concerned —
  * an advisor can prepare a return without the client watching it appear.
  */
-export async function findDocument(auth: AuthPayload, id: string): Promise<Document | null> {
+export async function findDocument(auth: AuthPayload, id: string, tx?: Pick<typeof db, 'select'>): Promise<Document | null> {
   if (!isId(id)) return null;
-  const [row] = await db.select().from(schema.documents).where(eq(schema.documents.id, id));
-  if (!row) return null;
-  if (auth.kind === 'provider') return row.firmId === auth.firmId ? row : null;
-  if (row.clientId !== auth.sub) return null;
-  if (row.kind === 'deliverable' && row.sharedAt === null) return null;
-  return row;
+  const visibility = auth.kind === 'provider'
+    ? eq(schema.documents.firmId, auth.firmId)
+    : and(
+        eq(schema.documents.clientId, auth.sub),
+        or(ne(schema.documents.kind, 'deliverable'), isNull(schema.documents.kind), isNotNull(schema.documents.sharedAt))
+      );
+  const query = (tx ?? db).select().from(schema.documents).where(and(eq(schema.documents.id, id), visibility));
+  // Mutations hold the row through their write so visibility cannot change
+  // between checking a shared document and using it.
+  const [row] = tx ? await query.for('update') : await query;
+  return row ?? null;
 }
 
 /** A version, via the document that owns it — so the document's rules apply to it too. */
@@ -131,12 +144,18 @@ export async function findTemplate(auth: AuthPayload, id: string): Promise<Reque
   return row;
 }
 
-/** A client of the advisor's firm, or null (the caller answers 404). */
+/** The same scope for full client rows and projected client details. */
+export function clientScope(auth: AuthPayload, id: string) {
+  if (!isId(id)) return undefined;
+  return and(
+    eq(schema.clients.id, id),
+    auth.kind === 'provider' ? eq(schema.clients.firmId, auth.firmId) : eq(schema.clients.id, auth.sub)
+  );
+}
+
 export async function findClient(auth: AuthPayload, id: string) {
-  if (!isId(id)) return null;
-  const [row] = await db.select().from(schema.clients).where(eq(schema.clients.id, id));
-  if (!row) return null;
-  if (auth.kind === 'provider' && row.firmId !== auth.firmId) return null;
-  if (auth.kind === 'client' && row.id !== auth.sub) return null;
-  return row;
+  const where = clientScope(auth, id);
+  if (!where) return null;
+  const [row] = await db.select().from(schema.clients).where(where);
+  return row ?? null;
 }

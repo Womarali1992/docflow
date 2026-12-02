@@ -3,6 +3,7 @@ import { and, desc, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db/client.js';
 import { authenticate } from '../middleware/auth.js';
 import type { Activity } from '../db/schema.js';
+import { queryId } from './scope.js';
 
 const router = asyncRouter();
 router.use(authenticate);
@@ -50,9 +51,10 @@ async function linksFor(list: Activity[]): Promise<Map<string, string | null>> {
 
 router.get('/', async (req, res) => {
   const auth = req.auth!;
-  const limitRaw = parseInt((req.query.limit as string) || '50', 10);
-  const limit = Math.min(Math.max(1, limitRaw), 200);
-  const clientId = req.query.clientId as string | undefined;
+  const rawLimit = typeof req.query.limit === 'string' && req.query.limit.trim() ? Number(req.query.limit) : NaN;
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.trunc(rawLimit)), 200) : 50;
+  const clientId = queryId(req, res, 'clientId');
+  if (clientId === null) return;
 
   if (auth.kind === 'provider') {
     const conditions = [eq(schema.activities.firmId, auth.firmId)];
@@ -71,7 +73,11 @@ router.get('/', async (req, res) => {
   const list = await db
     .select()
     .from(schema.activities)
-    .where(eq(schema.activities.clientId, auth.sub))
+    .where(and(
+      eq(schema.activities.clientId, auth.sub),
+      eq(schema.activities.actorKind, 'client'),
+      eq(schema.activities.actorId, auth.sub)
+    ))
     .orderBy(desc(schema.activities.createdAt))
     .limit(limit);
   return res.json(list.map((a) => ({ ...a, link: null })));

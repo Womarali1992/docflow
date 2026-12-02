@@ -7,14 +7,14 @@
  * client it is ignored entirely rather than honoured or rejected.
  */
 import { asyncRouter } from './async-router.js';
-import { and, desc, eq, ilike, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, isNotNull, isNull, or } from 'drizzle-orm';
 import { db, schema } from '../db/client.js';
 import { authenticate } from '../middleware/auth.js';
 import { NAME_MAX } from '../security/limits.js';
 import { serializeDocument, serializeRequest } from './serialize.js';
 import { attachmentsByRequest } from '../workflow/attachments.js';
 import { correctionsByRequest } from '../workflow/corrections.js';
-import { isId } from './scope.js';
+import { queryId } from './scope.js';
 
 const router = asyncRouter();
 router.use(authenticate);
@@ -33,13 +33,18 @@ router.get('/', async (req, res) => {
   const status = typeof req.query.status === 'string' ? req.query.status : undefined;
   const yearRaw = typeof req.query.year === 'string' ? Number.parseInt(req.query.year, 10) : NaN;
   const year = Number.isFinite(yearRaw) ? yearRaw : undefined;
-  const clientIdParam = typeof req.query.clientId === 'string' && isId(req.query.clientId) ? req.query.clientId : undefined;
+  const clientIdParam = queryId(req, res, 'clientId');
+  if (clientIdParam === null) return;
 
-  if (!q && !category && !status && year === undefined) {
+  if ((!q && !category && !status && year === undefined) || (year !== undefined && Math.abs(year) > 2147483647)) {
     return res.json({ query: '', documents: [], requests: [], truncated: false });
   }
 
   const term = q ? likeTerm(q) : null;
+  const engagementsInYear = year === undefined ? undefined : db
+    .select({ id: schema.engagements.id })
+    .from(schema.engagements)
+    .where(eq(schema.engagements.taxYear, year));
 
   /* -------------------------------------------------------------- documents */
   const docScope =
@@ -57,26 +62,14 @@ router.get('/', async (req, res) => {
     );
   }
   if (category) docConditions.push(eq(schema.documents.category, category));
+  if (engagementsInYear) docConditions.push(inArray(schema.documents.engagementId, engagementsInYear));
 
-  let documents = await db
+  const documents = await db
     .select()
     .from(schema.documents)
     .where(and(...docConditions))
     .orderBy(desc(schema.documents.uploadedAt))
     .limit(LIMIT + 1);
-
-  // Year filters on the engagement, so it needs the engagements those documents sit in.
-  if (year !== undefined) {
-    const engagementIds = documents.map((d) => d.engagementId).filter((id): id is string => id !== null);
-    const matching = engagementIds.length
-      ? await db
-          .select({ id: schema.engagements.id })
-          .from(schema.engagements)
-          .where(and(inArray(schema.engagements.id, engagementIds), eq(schema.engagements.taxYear, year)))
-      : [];
-    const keep = new Set(matching.map((e) => e.id));
-    documents = documents.filter((d) => d.engagementId !== null && keep.has(d.engagementId));
-  }
 
   /* --------------------------------------------------------------- requests */
   const reqScope =
@@ -90,11 +83,7 @@ router.get('/', async (req, res) => {
   if (status && ['requested', 'submitted', 'in_review', 'needs_correction', 'accepted', 'waived'].includes(status)) {
     reqConditions.push(eq(schema.requests.status, status as 'requested'));
   }
-  if (year !== undefined) {
-    reqConditions.push(
-      sql`${schema.requests.engagementId} IN (SELECT id FROM ${schema.engagements} WHERE tax_year = ${year})`
-    );
-  }
+  if (engagementsInYear) reqConditions.push(inArray(schema.requests.engagementId, engagementsInYear));
 
   const requests = await db
     .select()
