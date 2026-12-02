@@ -188,7 +188,7 @@ describe('2026-11-11 audit: what the record misses', () => {
     fx = await seedFixture();
   });
 
-  it.fails('F2 (R6): an advisor cannot choose a client password', async () => {
+  it('F2 (R6): an advisor cannot choose a client password', async () => {
     const colleague = await loginAs(fx, 'colleague1');
     const passwordOf = async () =>
       (await db.select({ hash: schema.clients.passwordHash }).from(schema.clients).where(eq(schema.clients.id, fx.client1a.id)))[0].hash;

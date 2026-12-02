@@ -165,17 +165,18 @@ describe('sessions', () => {
     expect(after.body).toHaveLength(1);
   });
 
-  it("an advisor setting a client's password revokes that client's sessions", async () => {
-    const clientCookie = await loginAs(fx, 'client1a');
-    const advisor = await loginAs(fx, 'provider1');
+  it("a client changing their password revokes their other sessions", async () => {
+    const current = await loginAs(fx, 'client1a');
+    const other = await loginAs(fx, 'client1a');
 
     const res = await request(app)
-      .patch(`/api/clients/${fx.client1a.id}`)
-      .set('Cookie', advisor)
-      .send({ password: 'brand-new-password-1' });
+      .post('/api/auth/password')
+      .set('Cookie', current)
+      .send({ currentPassword: PASSWORD, newPassword: 'brand-new-password-1' });
     expect(res.status).toBe(200);
 
-    expect((await me(clientCookie)).body.reason).toBe('revoked');
+    expect((await me(current)).status).toBe(200);
+    expect((await me(other)).body.reason).toBe('revoked');
 
     const relogin = await request(app)
       .post('/api/auth/login')
