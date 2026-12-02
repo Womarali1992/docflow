@@ -1,31 +1,43 @@
 import { asyncRouter } from './async-router.js';
+import type { Response } from 'express';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, schema } from '../db/client.js';
 import { auditRequest } from '../db/audit.js';
-import { authenticate } from '../middleware/auth.js';
+import { authenticate, type AuthPayload } from '../middleware/auth.js';
 import { recordActivity } from '../db/activity-log.js';
 import { notify, notifyAdvisors } from '../notify.js';
 import { MESSAGE_MAX } from '../security/limits.js';
+import { badRequest, findClient, findDocument, notFound, queryId } from './scope.js';
 
 const router = asyncRouter();
 router.use(authenticate);
 
+async function threadClientId(auth: AuthPayload, res: Response, requested: string | undefined): Promise<string | null> {
+  if (auth.kind === 'client') return auth.sub;
+  if (!requested) {
+    badRequest(res, 'clientId required');
+    return null;
+  }
+  const client = await findClient(auth, requested);
+  if (client) return client.id;
+  notFound(res);
+  return null;
+}
+
+async function documentBelongsToThread(tx: Pick<typeof db, 'select'>, auth: AuthPayload, clientId: string, documentId: string): Promise<boolean> {
+  const document = await findDocument(auth, documentId, tx);
+  return document?.clientId === clientId;
+}
+
 router.get('/', async (req, res) => {
   const auth = req.auth!;
-  const clientId = req.query.clientId as string | undefined;
-  const documentId = req.query.documentId as string | undefined;
-
-  let resolvedClientId: string | undefined;
-  if (auth.kind === 'client') {
-    resolvedClientId = auth.sub;
-  } else {
-    if (!clientId) return res.status(400).json({ error: 'clientId required' });
-    resolvedClientId = clientId;
-    // The client has to be one of the firm's.
-    const [c] = await db.select().from(schema.clients).where(eq(schema.clients.id, resolvedClientId));
-    if (!c || c.firmId !== auth.firmId) return res.status(404).json({ error: 'Not found' });
-  }
+  const clientId = queryId(req, res, 'clientId');
+  if (clientId === null) return;
+  const documentId = queryId(req, res, 'documentId');
+  if (documentId === null) return;
+  const resolvedClientId = await threadClientId(auth, res, clientId);
+  if (!resolvedClientId) return;
 
   const conditions = [eq(schema.messages.clientId, resolvedClientId)];
   if (documentId) conditions.push(eq(schema.messages.documentId, documentId));
@@ -49,28 +61,22 @@ router.patch('/read', async (req, res) => {
   const parsed = readSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
 
-  let clientId: string;
-  if (auth.kind === 'client') {
-    clientId = auth.sub;
-  } else {
-    if (!parsed.data.clientId) return res.status(400).json({ error: 'clientId required' });
-    clientId = parsed.data.clientId;
-    const [c] = await db.select().from(schema.clients).where(eq(schema.clients.id, clientId));
-    if (!c || c.firmId !== auth.firmId) return res.status(404).json({ error: 'Not found' });
-  }
+  const clientId = await threadClientId(auth, res, parsed.data.clientId);
+  if (!clientId) return;
+  const { documentId } = parsed.data;
 
   const conditions = [
     eq(schema.messages.clientId, clientId),
     isNull(schema.messages.readAt),
     sql`${schema.messages.senderKind}::text <> ${auth.kind}`,
   ];
-  if (parsed.data.documentId) conditions.push(eq(schema.messages.documentId, parsed.data.documentId));
+  if (documentId) conditions.push(eq(schema.messages.documentId, documentId));
 
-  const updated = await db
-    .update(schema.messages)
-    .set({ readAt: new Date() })
-    .where(and(...conditions))
-    .returning({ id: schema.messages.id });
+  const updated = await db.transaction(async (tx) => {
+    if (documentId && !(await documentBelongsToThread(tx, auth, clientId, documentId))) return null;
+    return tx.update(schema.messages).set({ readAt: new Date() }).where(and(...conditions)).returning({ id: schema.messages.id });
+  });
+  if (!updated) return notFound(res);
 
   res.json({ updated: updated.length });
 });
@@ -86,25 +92,19 @@ router.post('/', async (req, res) => {
   const parsed = sendSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
 
-  let clientId: string;
   const firmId = auth.firmId;
-
-  if (auth.kind === 'client') {
-    clientId = auth.sub;
-  } else {
-    if (!parsed.data.clientId) return res.status(400).json({ error: 'clientId required' });
-    clientId = parsed.data.clientId;
-    const [c] = await db.select().from(schema.clients).where(eq(schema.clients.id, clientId));
-    if (!c || c.firmId !== firmId) return res.status(404).json({ error: 'Not found' });
-  }
+  const clientId = await threadClientId(auth, res, parsed.data.clientId);
+  if (!clientId) return;
+  const { documentId } = parsed.data;
 
   const msg = await db.transaction(async (tx) => {
+    if (documentId && !(await documentBelongsToThread(tx, auth, clientId, documentId))) return null;
     const [row] = await tx
       .insert(schema.messages)
       .values({
         clientId,
         firmId,
-        documentId: parsed.data.documentId,
+        documentId,
         senderKind: auth.kind,
         senderId: auth.sub,
         senderName: auth.name,
@@ -114,6 +114,7 @@ router.post('/', async (req, res) => {
     await auditRequest(req, { action: 'message.sent', targetType: 'message', targetId: row.id, clientId }, tx);
     return row;
   });
+  if (!msg) return notFound(res);
 
   /* To the other side of the thread, and never with the message text: the
      notification list is glanced at, and a subject line is not a safe place
@@ -133,7 +134,7 @@ router.post('/', async (req, res) => {
     firmId,
     clientId,
     type: 'message',
-    description: parsed.data.documentId ? `sent message about a document` : `sent a message`,
+    description: documentId ? 'sent message about a document' : 'sent a message',
     actorKind: auth.kind,
     actorId: auth.sub,
     actorName: auth.name,

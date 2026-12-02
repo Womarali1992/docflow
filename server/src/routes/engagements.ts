@@ -22,7 +22,7 @@ import { correctionsByRequest } from '../workflow/corrections.js';
 import { exportFilename, manifestCsv, planExport } from '../workflow/export.js';
 import { contentDisposition } from '../files/filename.js';
 import { ZipFile } from 'yazl';
-import { advisorOnly, badRequest, findClient, findEngagement, findTemplate, notFound, requireOpenEngagement } from './scope.js';
+import { advisorOnly, badRequest, findClient, findEngagement, findTemplate, notFound, queryId, requireOpenEngagement } from './scope.js';
 import { notify } from '../notify.js';
 import { remindNow } from '../jobs/handlers/reminders.js';
 
@@ -101,7 +101,8 @@ const NO_REQUESTS = { total: 0, outstanding: 0, submitted: 0, accepted: 0, waive
 /* The advisor's engagements (optionally one client's); a client sees only their own. */
 router.get('/', async (req, res) => {
   const auth = req.auth!;
-  const clientId = typeof req.query.clientId === 'string' ? req.query.clientId : undefined;
+  const clientId = queryId(req, res, 'clientId');
+  if (clientId === null) return;
 
   const where =
     auth.kind === 'provider'

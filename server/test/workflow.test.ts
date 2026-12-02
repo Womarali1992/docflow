@@ -1283,7 +1283,7 @@ describe('2026-11-11 audit: search', () => {
     fx = await seedFixture();
   });
 
-  it.fails('S2 (R9): the year filter finds a match older than the newest fifty', async () => {
+  it('S2 (R9): the year filter finds a match older than the newest fifty', async () => {
     const advisor = await loginAs(fx, 'provider1');
     const c = fx.client1a;
     const [earlier] = await db

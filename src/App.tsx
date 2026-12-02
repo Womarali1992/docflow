@@ -81,9 +81,7 @@ const App = () => (
           <Route path="/client/:clientId" element={<Navigate to="/portal" replace />} />
         </Route>
 
-        <Route element={<DocFlowLayout />}>
-          <Route path="*" element={<NotFound />} />
-        </Route>
+        <Route path="*" element={<NotFound />} />
       </Routes>
     </BrowserRouter>
   </TooltipProvider>

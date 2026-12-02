@@ -28,6 +28,7 @@
  * `asyncRouter()` becomes `Router()` again.
  */
 import { Router, type NextFunction, type Request, type Response, type Router as ExpressRouter } from 'express';
+import { isId, notFound } from './scope.js';
 
 /**
  * Only the HTTP verbs. `use` and `param` take middleware, and the middleware
@@ -69,6 +70,12 @@ function wrap(fn: unknown): unknown {
 /** `express.Router()`, with the guarantee above on every verb it routes. */
 export function asyncRouter(): ExpressRouter {
   const router = Router();
+  for (const name of ['id', 'versionId']) {
+    router.param(name, (_req, res, next, value) => {
+      if (!isId(value)) return notFound(res);
+      next();
+    });
+  }
   for (const verb of VERBS) {
     const original = router[verb].bind(router) as (...args: unknown[]) => unknown;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
