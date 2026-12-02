@@ -29,12 +29,14 @@ that cannot be undone quietly (BitLocker's recovery key).
 # 1. Clone, elevated, into C:\docflow\app
 git clone https://github.com/Womarali1992/docflow.git C:\docflow\app
 cd C:\docflow\app
+git switch --detach <approved-full-sha>
+if ($LASTEXITCODE -ne 0) { throw 'Could not select the approved release.' }
 
 # 2. Postgres: config, roles, database
 #    - copy ops\windows\postgresql.conf.snippet into <PGDATA>\postgresql.conf
 #    - replace <PGDATA>\pg_hba.conf with ops\windows\pg_hba.conf.example
 #    - Restart-Service postgresql-x64-17
-#    - create the roles and database (SQL is in pg_hba.conf.example)
+#    - create the runtime and migration roles and database (see pg_hba.conf.example)
 
 # 3. ClamAV: copy both example configs, run freshclam ONCE by hand (~250 MB),
 #    then install clamd and freshclam as services.
@@ -46,10 +48,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\install.ps1 `
     -DataRoot D:\docflow-data -BackupDest E:\docflow-backups
 
 # 6. Edit server\.env — the production block at the bottom of .env.example says
-#    exactly which lines. Generate the two secrets ON THIS MACHINE.
+#    exactly which lines. Generate the two secrets ON THIS MACHINE. Set
+#    SERVE_STATIC=1 so Express serves the frontend with its HTML headers.
 
-# 7. Migrations
-cd server; npm run db:migrate; cd ..
+# 7. Apply migrations using the maintenance command below. Apply the grants
+#    in pg_hba.conf.example before starting the API with its runtime role.
 
 # 8. Caddy: copy ops\windows\Caddyfile.example to C:\docflow\caddy\Caddyfile and
 #    put the real hostname in it. Download caddy.exe into C:\docflow\caddy\.
@@ -57,9 +60,36 @@ cd server; npm run db:migrate; cd ..
 # 9. Start everything
 Start-Service docflow-api, docflow-worker, caddy
 
-# 10. Prove it
-powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\verify.ps1 -HostName docs.firm.com
+# 10. Take the first backup, then verify
+powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\backup.ps1 -Dest E:\docflow-backups
+powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\verify.ps1 -HostName docs.firm.com -StrictProduction
+# After verification succeeds, enable automatic service startup.
+Set-Service docflow-api -StartupType Automatic
+Set-Service docflow-worker -StartupType Automatic
+Set-Service caddy -StartupType Automatic
 ```
+
+Run migrations in an operator PowerShell with the pinned checkout as the current directory.
+Load the approved owner connection into `MIGRATION_DATABASE_URL` for that process. During a
+rehearsal the URL must name the verified scratch restore database.
+
+```powershell
+if (-not $env:MIGRATION_DATABASE_URL) { throw 'Load the authorized migration connection first.' }
+$previousDatabaseUrl = $env:DATABASE_URL
+Push-Location server
+try {
+    $env:DATABASE_URL = $env:MIGRATION_DATABASE_URL
+    npm run db:migrate
+    if ($LASTEXITCODE -ne 0) { throw 'Migration failed.' }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+    Remove-Item Env:MIGRATION_DATABASE_URL
+    Pop-Location
+}
+```
+
+Perform runtime verification with the owner's connection cleared and the installed runtime
+configuration loaded.
 
 ### The certificate
 
@@ -109,14 +139,27 @@ jobs count; a non-zero one is almost always email credentials.
 **Every month:** run a restore drill against the most recent set. A backup nobody has restored is a
 hypothesis.
 
-**When updating:**
+**When updating**, use the authorized Windows host, a reviewed full commit ID already on
+`origin/main`, and the existing encrypted backup destination. Verify the current deployment and
+its recovery evidence before starting. The deployment host builds the pinned release locally.
+Supply the separate `MIGRATION_DATABASE_URL` to the maintenance process when migrations are pending.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\update.ps1 -HostName docs.firm.com
+powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\update.ps1 `
+    -Commit <approved-full-sha> -ExpectedComputerName <pilot-computer-name> `
+    -HostName docs.firm.com -BackupDest E:\docflow-backups
 ```
 
-It backs up first, refuses to run on a dirty working tree, builds before stopping anything, migrates,
-restarts and verifies. The portal is down only for the migration and two service restarts.
+Use `-PrepareOnly` with `-Commit` to rehearse the pinned build and frontend checks without operating
+services or the database. Deployment checks that the staged build reports the approved commit,
+matches the checkout to the installed WinSW services, and compares its database configuration
+with the current shell. It disables Caddy and the worker across restarts, stops the API, then takes
+a fresh backup. Verify the candidate privately on loopback before admitting public traffic and
+releasing queued jobs. The final check requires a new worker heartbeat for the pinned release.
+The previous build and server dependencies are retained beside the checkout. If the target has a
+pending legacy contraction, follow the separate recovery and migration sequence below. On a
+pilot that still uses a Caddy static file handler, apply the current example configuration and set
+`SERVE_STATIC=1` before the production verification.
 
 ## When something is wrong (C5.3)
 
@@ -155,26 +198,20 @@ anything, so tell them.
 
 ### An update went wrong
 
-`update.ps1` takes a backup before it touches anything, so the last good copy is minutes old.
+If preparation fails, the current service files are still in place. If installation fails before
+migration, the updater attempts to put those files back and restart. After a migration attempt the
+portal stays stopped on failure. Record the previous commit, the printed `previous` directory and
+the pre-update backup set. If admission never started, restore and verify that set before
+promoting it. After admission, the candidate may already have accepted uploads or processed jobs.
+Keep the current database and version files together. A recovery that discards writes requires
+incident approval and a record of what would be lost.
 
-```powershell
-# 1. Stop the services
-Stop-Service docflow-api, docflow-worker
-
-# 2. Put the code back
-cd C:\docflow\app; git reset --hard <the commit update.ps1 printed as "before">
-
-# 3. Rebuild
-npm ci; npm run build; cd server; npm ci; npm run build; cd ..
-
-# 4. If a MIGRATION was the problem, the database has to go back too — restore
-#    the pre-update set into docflow_restore, check it, then promote it. Never
-#    pg_restore over the live database while it is the only copy.
-
-# 5. Start and verify
-Start-Service docflow-api, docflow-worker
-powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\verify.ps1 -HostName docs.firm.com
-```
+To return to the previous code, switch the clean checkout to the previous commit with
+`git switch --detach <previous-full-sha>`. Move the candidate `dist`, `server\dist` and
+`server\node_modules` to a separate directory and put the matching directories from `previous` back
+in their original locations. Match the release to the verified database schema. Start the API,
+worker and Caddy only after the code and database agree, then run production verification and
+re-enable the nightly backup task.
 
 ### Somebody is locked out
 
@@ -220,7 +257,7 @@ inspection. Sets older than `-Keep` days (30) are pruned by folder name.
 - `server\.env` with `DATABASE_URL` (the scripts never take passwords on the command line;
   `PGPASSWORD` is set only for the child process).
 - For the restore drill: `PG_ADMIN_URL` pointing at a superuser connection, because the app
-  role normally lacks CREATEDB (e.g. `postgres://postgres@localhost:5432/postgres`).
+  role normally lacks CREATEDB. Use the same host literal and port as the installed database URL.
 
 ### Run a backup
 
@@ -234,13 +271,14 @@ destination may never be inside the repository. Exit code 0 = set complete and v
 ### Restore drill
 
 ```powershell
-$env:PG_ADMIN_URL = 'postgres://postgres@localhost:5432/postgres'
-powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 -From E:\docflow-backups\2026-09-05
+$env:PG_ADMIN_URL = 'postgres://postgres@127.0.0.1:5432/postgres'
+powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 `
+    -From E:\docflow-backups\2026-09-05 -Target docflow_restore_legacy -RestoreTo D:\docflow-restore-legacy
 ```
 
-The drill always rebuilds a **scratch** database (`docflow_restore` by default; the name must
-start with `docflow_restore`) and mirrors the files into `%USERPROFILE%\docflow-restore\uploads`
-(`-UploadsTo`). It then verifies:
+The drill rebuilds a **scratch** database (`docflow_restore` by default). Use a separate
+`-Target docflow_restore_<suffix>` for each retained drill. It copies files to a fresh
+`-RestoreTo` directory and verifies the set:
 
 1. the dump and every file in the set match the manifest hashes (the set is intact),
 2. every table's row count matches the manifest, as do "documents with file" and migrations,
@@ -252,13 +290,19 @@ before every schema migration; restore within 4 hours, data loss under 24 hours.
 
 ### Promoting a restored database (real incident)
 
-The scripts never touch the live `docflow` database. To put a verified restore into service:
-
-1. Stop the API (and, from C5.3, the worker service).
-2. As a superuser: `ALTER DATABASE docflow RENAME TO docflow_broken_<date>;` then
-   `ALTER DATABASE docflow_restore RENAME TO docflow;`
-3. Replace `server\uploads` with the restored files folder (keep the old one until verified).
-4. Start the API; sign in; open a document. Keep `docflow_broken_<date>` for a week.
+1. Disable and stop Caddy, the API and the worker. Pause the scheduled backup task.
+2. Identify the verified scratch database, its restored `files` directory, recovery key source,
+   source release and, for a legacy schema, restored `uploads`. Preserve a separate copy of the
+   current database, data directory and configuration before changing them.
+3. For a promotable restore, set `MIGRATION_DATABASE_URL` for the restore process so the
+   migration role owns the scratch database and its objects. Reapply the runtime grants in
+   `pg_hba.conf.example` and confirm the runtime role can read and write required rows and cannot
+   modify audit history or own tables. Point the installation at the verified database and
+   restored `DATA_ROOT` together. Use the verified recovery key. For a legacy release, put the
+   verified `uploads` tree at the legacy path. Apply the production ACLs and check integrity.
+4. Start the matching API on loopback and sign in and open a retained document. After verification,
+   start the worker and Caddy, confirm HTTPS health and worker heartbeat, and re-enable scheduled
+   backup. Retain the separately preserved installation until the incident is closed.
 
 ### Drill record
 
@@ -328,8 +372,7 @@ looking at a drive.
 Versions are immutable, so the files copy is `robocopy /XO` — incremental. A season of scans is not
 re-copied every night; only what is new.
 
-Scheduled task on the firm PC (C5.3 installs it): daily 02:00, as `docflow-svc`, "run whether user is
-logged on or not". Keep 30 days (`-Keep`).
+The installer registers the task as SYSTEM at 02:00 daily. The task retains 30 days by default.
 
 ### Restore drill
 
@@ -337,13 +380,15 @@ logged on or not". Keep 30 days (`-Keep`).
 backed up:
 
 ```powershell
-$env:PG_ADMIN_URL = 'postgres://postgres@localhost:5432/postgres'
-powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 -From E:\docflow-backups\2026-09-07
+$env:PG_ADMIN_URL = 'postgres://postgres@127.0.0.1:5432/postgres'
+powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 `
+    -From E:\docflow-backups\2026-09-07 -Target docflow_restore_drill -RestoreTo D:\docflow-restore-drill
 ```
 
-It refuses any target that is not `docflow_restore*`, so it can never restore over the live
-database. It then compares every table's row count with the manifest and runs `npm run integrity`,
-which checks each version's bytes against **both** the database's sha256 and the manifest's.
+Use a fresh directory on an encrypted volume. The script requires a scratch database name,
+rejects the configured live database and validates the directory against live storage and the
+backup set. It compares row counts, file hashes and, when a TOTP secret exists, decryption
+using the backed-up key or an explicit escrow file.
 
 ### Drill record
 
@@ -351,24 +396,34 @@ which checks each version's bytes against **both** the database's sha256 and the
 |---|---|---|---|
 | 2026-09-05 | dev box, v1 | PASS | legacy schema, uploads only |
 | 2026-09-07 | `C:\Users\omara\docflow-backups\2026-09-07_020646` (dev box, v2) | **PASS** in 7.2 s | 20 tables matched, 5 document versions + 5 legacy files verified against the database and the manifest; restored to `docflow_restore` and `C:\Users\omara\docflow-restore` |
+| 2026-12-02 | Isolated Windows development cluster, synthetic v3 set | **PASS** in 3.5 s | 8 migrations, one retained version, one redundant legacy file, and a TOTP secret decrypted with the backed-up key. The scratch restore then migrated to 15 with integrity passing. Manifest SHA-256 `8a503d574893a0e2952c7f2fd3e779aa1f922201e0ece7ec8aad0c09f6a712cc`. |
+
+The Windows development rehearsal also verified a split-role backup and restore. The runtime
+role could take the backup and append audit rows but could not alter existing audit history.
+The migration role owned and upgraded the restored database. The maintenance command applied all
+15 migrations to a separate scratch database and cleared the owner connection. Caddy accepted the proxy
+configuration and rejected an invalid one. Both access and error logs redacted a synthetic
+marker on successful and failed requests. The combined dependency candidate `b7794ee` also
+served the HTML security headers over local TLS and produced a fresh worker heartbeat for the
+candidate. Production records require the authorized pilot host and its backup set.
 
 ### The C5.4 contraction (2026-09-07)
 
-The one destructive migration in the programme. `0008_contract` drops 18 legacy `documents` columns
+The first destructive migration in the programme. `0008_contract` drops 17 legacy `documents` columns
 and the `presets` table, makes `documents.kind` NOT NULL, and backfills `clients.email_normalized`
 before making it NOT NULL and unique. `server\uploads` is then deleted by hand.
 
-> **STATUS: NOT YET RUN.** The migration is written and committed; it has been applied only to
-> `docflow_test`, which the test harness builds from empty on every run. The dev database is still at
-> `0007_workflow_model` with every legacy column and the `presets` table intact, and `server\uploads`
-> still holds its 5 files. Do not read the table below as a record of a completed drop.
+> **Pilot status: awaiting target verification.** The development database was verified on
+> 2 December 2026 at `0014_contract_provider_tenant`, with all 15 migrations applied.
+> The table below records development pre-contraction checks from September.
+> Use the pilot database and storage for the live checks.
 
 **What must be checked first, on the target database — all of it, every time, on every machine:**
 
 | Check | Why | Dev box, 2026-09-07 |
 |---|---|---|
 | `SELECT count(*) FROM documents WHERE kind IS NULL` | a row the import never converted would lose its only data | **0** ✅ |
-| duplicate / NULL `clients.email_normalized` | the unique index fails loudly rather than dedupe silently | **0 / 0** ✅ |
+| duplicate values after `COALESCE(email_normalized, lower(trim(email)))` | the unique index requires unique values after the migration backfill | **0 / 0 duplicate / NULL** after backfill ✅ |
 | `SELECT count(*) FROM presets` | the table is dropped | **0** ✅ |
 | `npm run legacy:redundancy` — every file in `server\uploads` sha256-compared to a retained version under `DATA_ROOT` | this is what makes deleting the tree safe | **5 / 5 redundant, 0 orphans** ✅ 2026-09-07 |
 
@@ -387,27 +442,31 @@ A backup was taken by hand before the first attempt (`docflow-backups\2026-09-07
 fresh one immediately before actually running the migration** — that set predates the contraction
 commit.
 
-**The order, when you run it:**
+**The order on the authorized installation**
 
-```
-cd server
-npm run count                     # record the before-state
-npm run integrity                 # legacy tree intact
-npm run legacy:redundancy         # ...and redundant. MUST pass; it is the licence for the rm
-.\ops\windows\backup.ps1          # fresh set, from the repo root
-npm run db:migrate                # applies 0008_contract
-npm run count                     # presets gone, migrations = 9
-npm run integrity                 # the surviving tree still matches the database
-# only now:  Remove-Item server\uploads -Recurse -Force
-```
+1. Prepare the pinned release. Confirm the configured target, its migration state and its data
+   directory. Resolve any conflicting shell environment values. Disable Caddy, API, worker and
+   the nightly task so the target stays quiescent through the migration and any restart.
+2. From the checkout's `server` directory run `npm run count`, `npm run integrity` and
+   `npm run legacy:redundancy`. Confirm the target counts in the table and stop on any failure.
+3. From the checkout root run `ops\windows\backup.ps1` with the encrypted backup destination.
+   Record the fresh set and confirm exit 0. Run `ops\windows\restore.ps1` against that exact set
+   with a new scratch database name and directory. Confirm integrity and the backed-up or explicitly
+   escrowed recovery key. Rehearse the pinned migrations on the scratch restore first.
+4. Run the maintenance command under Install order with the migration owner URL for the
+   recorded target. Let it clear the owner connection before running count, status and integrity
+   as the runtime role. Confirm the applied migration count and
+   tags match the pinned journal, `presets` is absent and retained files still match.
+5. Verify the API on loopback before enabling Caddy and the worker. Verify the public release and
+   resume scheduled backup. Preserve the checked legacy tree and its backup through validation.
 
 **Still outstanding — the pilot is not finished until these are done and dated here.** They need the
 firm PC (or a staging Windows box), a phone and a second machine on the LAN:
 
-- [ ] **the contraction itself**, in the order above. `npm run legacy:redundancy` passed 5/5 with 0
-      orphans on 2026-09-07, so all four preconditions are met; what is left is a fresh backup →
-      `npm run db:migrate` → delete `server\uploads`. Everything else in this list can be done before
-      or after; this one is the destructive step, and it has not been run.
+- [ ] **Pilot migration state and contraction.** Record the target's applied migrations.
+      If `0008_contract` is pending on a populated database, run the target checks above and retain
+      evidence from a fresh backup and its verified restore before applying it. Verify the running
+      release, retained bytes and migration counts before retiring the exact checked legacy tree.
 - [ ] a client's whole journey — invitation → MFA → upload → correction → resubmission → download —
       on a desktop **and** a phone, including **one file whose name is not plain ASCII**
       (`Résumé.pdf`, `2026 Form 1040 — draft.pdf`). This is a real defect class, not a formality:
@@ -544,16 +603,26 @@ firm's control. When in doubt leave it off: the import is still correct, the fil
 
 ### Rehearse first — this is not optional
 
-Run it against a restored copy before the real database, and compare the report:
+Run this historical importer from the pre-contraction revision that contains it. Restore into a
+fresh encrypted directory and a scratch database, then use that database and directory for the
+dry run. Compare the report before any live use.
 
 ```
-$env:PG_ADMIN_URL = 'postgres://postgres@localhost:5432/postgres'
-powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 -From <backup set>
-$env:DATABASE_URL = 'postgres://docflow:...@localhost:5432/docflow_restore'
-$env:UPLOADS_DIR  = 'C:\Users\<you>\docflow-restore\uploads'
-$env:DATA_ROOT    = 'C:\Users\<you>\docflow-restore\data'
+$env:PG_ADMIN_URL = 'postgres://postgres@127.0.0.1:5432/postgres'
+powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\restore.ps1 `
+    -From <backup-set> -Target docflow_restore_import -RestoreTo D:\docflow-restore-import
+if ($LASTEXITCODE -ne 0) { throw 'Scratch restore failed.' }
+# Open a separate operator shell in the pre-contraction checkout, under server\.
+# Load the scratch migration-owner URL from the approved secret source for this process.
+$env:DATABASE_URL = $env:MIGRATION_DATABASE_URL
+if (-not $env:DATABASE_URL) { throw 'Load the scratch migration connection first.' }
+$env:UPLOADS_DIR  = 'D:\docflow-restore-import\uploads'
+$env:DATA_ROOT    = 'D:\docflow-restore-import'
 npx tsx src/db/migrate.ts
+if ($LASTEXITCODE -ne 0) { throw 'Scratch migration failed.' }
 npx tsx src/db/migrate-legacy.ts --backup-manifest <manifest> --dry-run
+if ($LASTEXITCODE -ne 0) { throw 'Legacy import rehearsal failed.' }
+# Close the scratch operator shell to clear its environment.
 ```
 
 ### Rehearsal record

@@ -12,6 +12,39 @@ function Get-RepoRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 }
 
+function Get-DataRoot {
+    param([string]$ServerDir, [hashtable]$DotEnv)
+    $configured = $DotEnv['DATA_ROOT']
+    if (-not $configured) { $configured = '.data' }
+    return [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($ServerDir, $configured))
+}
+
+# Recovery targets must name plain filesystem paths. Resolving a path that
+# crosses a junction is insufficient for comparing it with the live store.
+function Get-PlainPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    $cursor = $full
+    while ($cursor) {
+        $item = Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Path crosses a reparse point: $cursor"
+        }
+        $parent = [IO.Path]::GetDirectoryName($cursor.TrimEnd('\'))
+        if ($parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+    return $full
+}
+
+function Test-PathOverlap {
+    param([string]$First, [string]$Second)
+    $firstPrefix = $First.TrimEnd('\') + '\'
+    $secondPrefix = $Second.TrimEnd('\') + '\'
+    return $firstPrefix.StartsWith($secondPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $secondPrefix.StartsWith($firstPrefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
 # Folder that holds pg_dump.exe / pg_restore.exe: $env:PG_BIN, or the newest
 # PostgreSQL major under Program Files. The client tools are not on PATH on a
 # stock Windows install.

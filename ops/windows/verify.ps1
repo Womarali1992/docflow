@@ -25,13 +25,26 @@
     The public hostname to test end-to-end (e.g. docs.firm.com). Optional.
 .PARAMETER ApiUrl
     The local API base (default http://127.0.0.1:4000).
+.PARAMETER StrictProduction
+    Requires installed services, HTTPS and HTML headers, current migrations,
+    a configured external data directory, fresh scanner signatures and a good backup.
+.PARAMETER LoopbackCandidate
+    Check the API privately while Caddy and the worker are stopped for cutover.
+.PARAMETER ExpectedCommit
+    Match the installed build to the pinned release.
+.PARAMETER WorkerStartedAfter
+    Require a matching worker heartbeat started after this timestamp.
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File ops\windows\verify.ps1 -HostName docs.firm.com
 #>
 [CmdletBinding()]
 param(
     [string]$HostName = '',
-    [string]$ApiUrl = 'http://127.0.0.1:4000'
+    [string]$ApiUrl = 'http://127.0.0.1:4000',
+    [switch]$StrictProduction,
+    [switch]$LoopbackCandidate,
+    [string]$ExpectedCommit = '',
+    [datetime]$WorkerStartedAfter = [datetime]::MinValue
 )
 
 Set-StrictMode -Version 2.0
@@ -53,11 +66,33 @@ function Check {
 }
 
 Write-Log 'DocFlow verification'
+if ($LoopbackCandidate -and (-not $StrictProduction -or -not $ExpectedCommit -or ([Uri]$ApiUrl).Host -ne '127.0.0.1')) {
+    throw 'A loopback candidate check requires strict verification, a commit and a loopback API URL.'
+}
+
+function Check-Html {
+    param([string]$BaseUrl)
+    try {
+        $html = Invoke-WebRequest -Uri "$BaseUrl/" -TimeoutSec 15 -UseBasicParsing
+        if ($html.StatusCode -ne 200 -or $html.Headers['Content-Type'] -notlike 'text/html*' -or
+            $html.Headers['Content-Security-Policy'] -notmatch "script-src 'self'" -or
+            -not $html.Headers['Permissions-Policy'] -or $html.Headers['Referrer-Policy'] -ne 'no-referrer') {
+            throw 'Expected the HTML shell with CSP, Permissions-Policy and no-referrer.'
+        }
+        Check 'portal HTML' 'PASS' 'application and security headers'
+    } catch {
+        Check 'portal HTML' 'FAIL' $_.Exception.Message
+    }
+}
 
 # --- Services ---------------------------------------------------------------
 foreach ($name in 'docflow-api', 'docflow-worker', 'caddy', 'postgresql-x64-17') {
     $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
-    if (-not $svc) { Check $name 'WARN' 'not installed on this machine' }
+    if ($LoopbackCandidate -and $name -in @('caddy', 'docflow-worker')) {
+        if ($svc -and $svc.Status -eq 'Stopped' -and $svc.StartType -eq 'Disabled') { Check $name 'PASS' 'maintenance' }
+        else { Check $name 'FAIL' 'must be stopped and disabled for maintenance' }
+    }
+    elseif (-not $svc) { Check $name $(if ($StrictProduction) { 'FAIL' } else { 'WARN' }) 'not installed on this machine' }
     elseif ($svc.Status -eq 'Running') { Check $name 'PASS' 'running' }
     else { Check $name 'FAIL' "status is $($svc.Status)" }
 }
@@ -72,7 +107,9 @@ try {
 }
 
 # --- End to end, the way a client reaches it --------------------------------
-if ($HostName) {
+if ($LoopbackCandidate) {
+    Check-Html $ApiUrl.TrimEnd('/')
+} elseif ($HostName) {
     try {
         $res = Invoke-WebRequest -Uri "https://$HostName/api/health" -TimeoutSec 15 -UseBasicParsing
         if ($res.StatusCode -eq 200) { Check 'through Caddy' 'PASS' "https://$HostName" }
@@ -80,6 +117,8 @@ if ($HostName) {
     } catch {
         Check 'through Caddy' 'FAIL' $_.Exception.Message
     }
+
+    if ($StrictProduction) { Check-Html "https://$HostName" }
 
     # --- Certificate expiry --------------------------------------------------
     try {
@@ -95,6 +134,8 @@ if ($HostName) {
     } catch {
         Check 'certificate' 'FAIL' $_.Exception.Message
     }
+} elseif ($StrictProduction) {
+    Check 'through Caddy' 'FAIL' '-HostName is required in strict production verification'
 } else {
     Check 'through Caddy' 'SKIP' 'pass -HostName to test the public path'
     Check 'certificate' 'SKIP' 'pass -HostName to check expiry'
@@ -108,10 +149,67 @@ $serverDir = Join-Path $repo 'server'
 $envFile = Join-Path $serverDir '.env'
 $dotenv = Get-DotEnv $envFile
 
-if ($dotenv.ContainsKey('DATA_ROOT') -and $dotenv['DATA_ROOT']) {
-    $dataRoot = [System.IO.Path]::GetFullPath((Join-Path $serverDir $dotenv['DATA_ROOT']))
-} else {
-    $dataRoot = Join-Path $serverDir '.data'
+$dataRoot = Get-DataRoot -ServerDir $serverDir -DotEnv $dotenv
+
+if ($ExpectedCommit) {
+    try {
+        $stamp = Get-Content -LiteralPath (Join-Path $serverDir 'dist\release.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($stamp.commit -ne $ExpectedCommit -or $stamp.dirty -ne $false) { throw 'Stamp mismatch' }
+        Check 'installed build' 'PASS' $ExpectedCommit
+    } catch {
+        Check 'installed build' 'FAIL' 'clean release stamp does not match the expected commit'
+    }
+    try {
+        $apiService = Get-CimInstance Win32_Service -Filter "Name='docflow-api'" -ErrorAction Stop
+        $listeners = @(Get-NetTCPConnection -LocalPort ([Uri]$ApiUrl).Port -State Listen -ErrorAction Stop)
+        if (-not $apiService.ProcessId -or $listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') {
+            throw 'Unexpected API socket'
+        }
+        $apiProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$($listeners[0].OwningProcess)" -ErrorAction Stop
+        if ($apiProcess.ParentProcessId -ne $apiService.ProcessId -or $apiProcess.CommandLine -notmatch 'dist[\\/]index\.js') {
+            throw 'Unexpected API process'
+        }
+        Check 'API listener' 'PASS' 'loopback only, owned by the installed WinSW service'
+    } catch {
+        Check 'API listener' 'FAIL' 'could not tie the loopback listener to the installed API service'
+    }
+}
+
+if ($StrictProduction) {
+    $repoPrefix = $repo.TrimEnd('\') + '\'
+    if (-not $dotenv['DATA_ROOT'] -or -not [IO.Path]::IsPathRooted($dotenv['DATA_ROOT']) -or
+        $dataRoot -eq $repo -or $dataRoot.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-Path -LiteralPath $dataRoot -PathType Container)) {
+        Check 'data configuration' 'FAIL' 'DATA_ROOT must identify an existing absolute directory outside the checkout'
+    } else {
+        Check 'data configuration' 'PASS' $dataRoot
+    }
+    try {
+        $status = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\status.mjs') -EnvVars @{
+            DATABASE_URL = $dotenv['DATABASE_URL']
+            DATA_ROOT = $dataRoot
+        }
+        if (-not $status.database.reachable -or -not $status.migrations -or
+            $status.migrations.appliedCount -eq 0 -or $status.migrations.pending.Count -ne 0 -or
+            $status.migrations.unknown -ne 0) {
+            throw 'Database unavailable or migrations differ from the release journal.'
+        }
+        Check 'migrations' 'PASS' "$($status.migrations.appliedCount) applied ($($status.migrations.last))"
+    } catch {
+        Check 'migrations' 'FAIL' 'Could not verify applied migrations against this release'
+    }
+    if ($WorkerStartedAfter -ne [datetime]::MinValue) {
+        try {
+            $beat = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\worker-status.mjs') -EnvVars @{ DATABASE_URL = $dotenv['DATABASE_URL'] }
+            if (-not $ExpectedCommit -or -not $beat -or $beat.version -ne $ExpectedCommit.Substring(0, 7) -or
+                $beat.host -ne $env:COMPUTERNAME -or [datetime]$beat.startedAt -lt $WorkerStartedAfter) {
+                throw 'Heartbeat mismatch'
+            }
+            Check 'worker heartbeat' 'PASS' $beat.version
+        } catch {
+            Check 'worker heartbeat' 'FAIL' 'no fresh heartbeat for this host and commit'
+        }
+    }
 }
 
 # --- clamd -------------------------------------------------------------------
@@ -119,6 +217,7 @@ $clamHost = '127.0.0.1'
 $clamPort = 3310
 if ($dotenv.ContainsKey('CLAMD_HOST') -and $dotenv['CLAMD_HOST']) { $clamHost = $dotenv['CLAMD_HOST'] }
 if ($dotenv.ContainsKey('CLAMD_PORT') -and $dotenv['CLAMD_PORT']) { $clamPort = [int]$dotenv['CLAMD_PORT'] }
+$client = $null
 try {
     $client = New-Object System.Net.Sockets.TcpClient
     $connect = $client.BeginConnect($clamHost, $clamPort, $null, $null)
@@ -131,22 +230,37 @@ try {
     $stream.WriteTimeout = 3000
     $ping = [System.Text.Encoding]::ASCII.GetBytes("zVERSION`0")
     $stream.Write($ping, 0, $ping.Length)
-    $buffer = New-Object byte[] 256
-    $read = $stream.Read($buffer, 0, $buffer.Length)
-    $reply = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read).Trim([char]0, ' ')
-    $client.Close()
-
-    $parts = $reply -split '/'
-    if ($parts.Count -ge 3) {
-        $built = [datetime]::Parse(($parts[2..($parts.Count - 1)] -join '/'))
+    $replyData = New-Object System.Text.StringBuilder
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    $byte = -1
+    while ($replyData.Length -lt 512 -and $wait.ElapsedMilliseconds -lt 3000) {
+        $stream.ReadTimeout = [Math]::Max(1, 3000 - $wait.ElapsedMilliseconds)
+        $byte = $stream.ReadByte()
+        if ($byte -le 0) { break }
+        [void]$replyData.Append([char]$byte)
+    }
+    if ($byte -ne 0) { throw 'Incomplete VERSION reply' }
+    $reply = $replyData.ToString().Trim()
+} catch {
+    $reply = $null
+    Check 'clamd' 'FAIL' ('no complete answer on {0}:{1}' -f $clamHost, $clamPort)
+} finally {
+    if ($client) { $client.Dispose() }
+}
+if ($null -ne $reply) {
+    $parts = $reply -split '/', 3
+    $built = [DateTime]::MinValue
+    $dateStyles = [Globalization.DateTimeStyles]::AllowWhiteSpaces -bor [Globalization.DateTimeStyles]::AssumeLocal
+    if ($parts.Count -eq 3 -and [DateTime]::TryParseExact($parts[2], 'ddd MMM d HH:mm:ss yyyy',
+        [Globalization.CultureInfo]::InvariantCulture, $dateStyles, [ref]$built)) {
         $age = [int]((Get-Date) - $built).TotalDays
-        if ($age -gt 7) { Check 'clamd' 'WARN' "$reply - signatures are $age days old (freshclam?)" }
+        if ($age -gt 7) { Check 'clamd' $(if ($StrictProduction) { 'FAIL' } else { 'WARN' }) "$reply - signatures are $age days old (freshclam?)" }
         else { Check 'clamd' 'PASS' "$reply" }
+    } elseif ($StrictProduction) {
+        Check 'clamd' 'FAIL' 'could not verify signature age'
     } else {
         Check 'clamd' 'PASS' $reply
     }
-} catch {
-    Check 'clamd' 'FAIL' "no answer on ${clamHost}:${clamPort} - uploads will be stored but stay unreadable"
 }
 
 # --- Disk --------------------------------------------------------------------
@@ -164,13 +278,13 @@ try {
 
 # --- Last backup -------------------------------------------------------------
 try {
-    $lastBackup = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\last-backup.mjs') -IgnoreExitCode
+    $lastBackup = Invoke-NodeJson -Script (Join-Path $serverDir 'scripts\last-backup.mjs') -EnvVars @{ DATABASE_URL = $dotenv['DATABASE_URL'] } -IgnoreExitCode
     if (-not $lastBackup.lastGoodAt) {
         Check 'backup' 'FAIL' 'no successful backup has ever been recorded'
     } else {
         $hours = [int]((Get-Date).ToUniversalTime() - [datetime]::Parse($lastBackup.lastGoodAt).ToUniversalTime()).TotalHours
         if ($hours -gt 36) { Check 'backup' 'FAIL' "last good backup was $hours hours ago - check the scheduled task" }
-        elseif ($lastBackup.lastRunOk -eq $false) { Check 'backup' 'WARN' "the most recent attempt FAILED; last good was $hours hours ago" }
+        elseif ($lastBackup.lastRunOk -eq $false) { Check 'backup' $(if ($StrictProduction) { 'FAIL' } else { 'WARN' }) "the most recent attempt FAILED; last good was $hours hours ago" }
         else { Check 'backup' 'PASS' "$hours hours ago, $($lastBackup.lastGoodFiles) file(s)" }
     }
 } catch {
