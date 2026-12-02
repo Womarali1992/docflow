@@ -85,7 +85,10 @@ router.post('/login', loginIpLimiter, loginEmailLimiter, async (req, res) => {
 
   if (kind === 'provider') {
     const provider = await findProviderByEmail(email);
-    if (!provider) return await refuseLogin(req, res, email, kind, 'no_such_account');
+    if (!provider) {
+      await verifyPassword(password, null);
+      return await refuseLogin(req, res, email, kind, 'no_such_account');
+    }
     const check = await verifyPassword(password, provider.passwordHash);
     if (!check.ok) return await refuseLogin(req, res, email, kind, 'wrong_password', provider.id);
     if (isRefusedDemoPassword(password)) return await refuseLogin(req, res, email, kind, 'demo_password', provider.id, DEMO_REFUSED);
@@ -113,7 +116,10 @@ router.post('/login', loginIpLimiter, loginEmailLimiter, async (req, res) => {
        which account it opens; only when it opens more than one is the person
        asked which firm, and then only the firms it opened are named. */
     const candidates = await findClientsByEmail(email, firmId);
-    if (candidates.length === 0) return await refuseLogin(req, res, email, kind, 'no_such_account');
+    if (candidates.length === 0) {
+      await verifyPassword(password, null);
+      return await refuseLogin(req, res, email, kind, 'no_such_account');
+    }
     const opened: { client: (typeof candidates)[number]; needsRehash: boolean }[] = [];
     for (const candidate of candidates) {
       const tried = await verifyPassword(password, candidate.passwordHash);

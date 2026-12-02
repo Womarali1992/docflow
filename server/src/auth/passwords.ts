@@ -11,6 +11,8 @@ import { z } from 'zod';
 export const PASSWORD_MIN = 12;
 export const PASSWORD_MAX = 1024;
 export const PASSWORD_BCRYPT_COST = 12;
+// Fixed bcrypt salt and digest for accounts without a usable hash.
+const DUMMY_BCRYPT_PAYLOAD = 'jO3rXJDXLRtSDZLcmWo4/.RNdx7Q/JW3nYc88/PIm5CluGBkjBr0i';
 
 export const passwordSchema = z
   .string()
@@ -39,7 +41,11 @@ export interface PasswordCheck {
 }
 
 export async function verifyPassword(plain: string, hash: string | null): Promise<PasswordCheck> {
-  if (!hash) return { ok: false, needsRehash: false };
+  if (!hash) {
+    const cost = String(bcryptCost()).padStart(2, '0');
+    await bcrypt.compare(plain, `$2a$${cost}$${DUMMY_BCRYPT_PAYLOAD}`);
+    return { ok: false, needsRehash: false };
+  }
   const ok = await bcrypt.compare(plain, hash);
   let needsRehash = false;
   if (ok) {
