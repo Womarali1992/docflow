@@ -19,14 +19,21 @@ export type AuditAction =
   | 'auth.login'
   | 'auth.login_failed'
   | 'auth.logout'
+  | 'auth.provider_signed_up'
+  | 'auth.mfa_enrollment_started'
   | 'auth.mfa_enrolled'
+  | 'auth.mfa_verified'
   | 'auth.mfa_failed'
+  | 'auth.recovery_codes_regenerated'
   | 'auth.password_changed'
   | 'auth.password_reset'
+  | 'auth.reset_link_created'
   | 'session.revoked'
   | 'invitation.created'
   | 'invitation.accepted'
   | 'client.created'
+  | 'client.edited'
+  | 'client.reset_link_created'
   | 'client.deactivated'
   | 'client.reactivated'
   /* An advisor removed a client's authenticator so they can enroll a new one (2026-10-28 audit). */
@@ -42,6 +49,8 @@ export type AuditAction =
   | 'staff.reactivated'
   | 'engagement.created'
   | 'engagement.closed'
+  | 'engagement.reopened'
+  | 'engagement.edited'
   /* A whole engagement copied out as a zip — every accepted file and every
      shared deliverable leaving the system at once (H8). */
   | 'engagement.exported'
@@ -51,10 +60,15 @@ export type AuditAction =
   | 'request.accepted'
   | 'request.correction_requested'
   | 'request.waived'
+  | 'request.reopened'
+  | 'request.edited'
+  | 'request.responded'
   /* A line taken off the checklist before anything was sent for it, and put back (2026-10-28 audit). */
   | 'request.removed'
   | 'request.restored'
   | 'document.published'
+  | 'document.created'
+  | 'document.edited'
   /* Stored and queued for a re-scan: the honest name for a 202, and the row a
      later `document.published` from the scan-retry job pairs with (H3). */
   | 'document.received'
@@ -68,6 +82,10 @@ export type AuditAction =
   | 'document.unarchived'
   /* The client took back a file they sent, before the advisor decided on it (2026-10-28 audit). */
   | 'document.withdrawn'
+  | 'template.created'
+  | 'template.edited'
+  | 'template.deleted'
+  | 'message.sent'
   | 'admin.action'
   | 'backup.run'
   /* An advisor put a failed background job back in the queue (H7). */

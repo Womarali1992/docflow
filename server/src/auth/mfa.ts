@@ -15,6 +15,7 @@ import { authenticator } from 'otplib';
 import QRCode from 'qrcode';
 import { and, eq, isNull, lt, or } from 'drizzle-orm';
 import { db, schema } from '../db/client.js';
+import { audit, type AuditEntry } from '../db/audit.js';
 import type { MfaTotp } from '../db/schema.js';
 import { decryptSecret, encryptSecret } from './crypto.js';
 
@@ -147,7 +148,12 @@ export function normalizeRecoveryCode(input: string): string {
 }
 
 /** Replaces every recovery code of the user with a fresh set; returns them once, formatted. */
-export async function regenerateRecoveryCodes(userKind: UserKind, userId: string, now = new Date()): Promise<string[]> {
+export async function regenerateRecoveryCodes(
+  userKind: UserKind,
+  userId: string,
+  now = new Date(),
+  auditEntry?: AuditEntry
+): Promise<string[]> {
   const codes = Array.from({ length: RECOVERY_CODE_COUNT }, randomRecoveryCode);
   const hashes = await Promise.all(codes.map((c) => bcrypt.hash(c, RECOVERY_CODE_BCRYPT_COST)));
   await db.transaction(async (tx) => {
@@ -155,6 +161,7 @@ export async function regenerateRecoveryCodes(userKind: UserKind, userId: string
       .delete(schema.recoveryCodes)
       .where(and(eq(schema.recoveryCodes.userKind, userKind), eq(schema.recoveryCodes.userId, userId)));
     await tx.insert(schema.recoveryCodes).values(hashes.map((codeHash) => ({ userKind, userId, codeHash, createdAt: now })));
+    if (auditEntry) await audit(auditEntry, tx);
   });
   return codes.map(formatRecoveryCode);
 }

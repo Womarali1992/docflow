@@ -14,7 +14,83 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { desc, eq } from 'drizzle-orm';
 import { db, schema } from '../src/db/client.js';
+import type { AuditAction } from '../src/db/audit.js';
 import { app, loginAs, passwordLogin, request, seedFixture, PASSWORD, type Fixture } from './helpers.js';
+import { MUTATING, routeTable } from './route-table.js';
+
+const uploadEvents = ['document.published', 'document.received', 'document.quarantined'] as const;
+const mutationAudits = {
+  'POST /api/auth/login': ['auth.login', 'auth.login_failed'],
+  'POST /api/auth/signup-provider': 'auth.provider_signed_up',
+  'POST /api/auth/logout': 'auth.logout',
+  'POST /api/auth/logout-all': 'session.revoked',
+  'POST /api/auth/password': 'auth.password_changed',
+  'POST /api/auth/password-reset/request': 'auth.reset_link_created',
+  'POST /api/auth/password-reset/confirm': 'auth.password_reset',
+  'POST /api/auth/mfa/verify': 'auth.mfa_verified',
+  'POST /api/auth/mfa/enroll': 'auth.mfa_enrollment_started',
+  'POST /api/auth/mfa/enroll/confirm': 'auth.mfa_enrolled',
+  'POST /api/auth/mfa/recovery-codes': 'auth.recovery_codes_regenerated',
+  'POST /api/invitations/:token/accept': 'invitation.accepted',
+  'POST /api/staff-invitations/:token/accept': 'staff.invitation_accepted',
+  'POST /api/clients': 'client.created',
+  'PATCH /api/clients/:id': ['client.edited', 'client.email_changed'],
+  'POST /api/clients/:id/invitations': 'invitation.created',
+  'POST /api/clients/:id/password-reset': 'client.reset_link_created',
+  'POST /api/clients/:id/mfa-reset': 'client.mfa_reset',
+  'POST /api/clients/:id/deactivate': 'client.deactivated',
+  'POST /api/clients/:id/assign': 'client.reassigned',
+  'POST /api/clients/:id/reactivate': 'client.reactivated',
+  'POST /api/engagements': 'engagement.created',
+  'PATCH /api/engagements/:id': 'engagement.edited',
+  'POST /api/engagements/:id/close': 'engagement.closed',
+  'POST /api/engagements/:id/remind': 'engagement.reminded',
+  'POST /api/engagements/:id/reopen': 'engagement.reopened',
+  'POST /api/engagements/:id/requests': 'request.created',
+  'POST /api/engagements/:id/uploads': uploadEvents,
+  'PATCH /api/requests/:id': 'request.edited',
+  'POST /api/requests/:id/accept': 'request.accepted',
+  'POST /api/requests/:id/request-correction': 'request.correction_requested',
+  'POST /api/requests/:id/waive': 'request.waived',
+  'POST /api/requests/:id/reopen': 'request.reopened',
+  'POST /api/requests/:id/remove': 'request.removed',
+  'POST /api/requests/:id/restore': 'request.restored',
+  'POST /api/requests/:id/respond': 'request.responded',
+  'POST /api/requests/:id/uploads': uploadEvents,
+  'POST /api/documents': 'document.created',
+  'PATCH /api/documents/:id': 'document.edited',
+  'DELETE /api/documents/:id': 'document.archived',
+  'POST /api/documents/:id/accept': 'request.accepted',
+  'POST /api/documents/:id/request-correction': 'request.correction_requested',
+  'POST /api/documents/:id/share': 'document.shared',
+  'POST /api/documents/:id/unshare': 'document.unshared',
+  'POST /api/documents/:id/archive': 'document.archived',
+  'POST /api/documents/:id/unarchive': 'document.unarchived',
+  'POST /api/documents/:id/withdraw': 'document.withdrawn',
+  'POST /api/documents/:id/versions': uploadEvents,
+  'POST /api/templates': 'template.created',
+  'PATCH /api/templates/:id': 'template.edited',
+  'DELETE /api/templates/:id': 'template.deleted',
+  'POST /api/messages': 'message.sent',
+  'POST /api/ops/jobs/:id/retry': 'job.retried',
+  'POST /api/firm/advisors': 'staff.invited',
+  'POST /api/firm/advisors/:id/invitations': 'staff.invited',
+  'POST /api/firm/advisors/:id/deactivate': 'staff.deactivated',
+  'POST /api/firm/advisors/:id/reactivate': 'staff.reactivated',
+} satisfies Record<string, AuditAction | readonly AuditAction[]>;
+
+const auditExemptions = {
+  'PATCH /api/messages/read': 'Only updates the read marker for the caller.',
+  'POST /api/notifications/read': 'Only updates the read marker for the caller.',
+};
+
+it('gives every mutating route an audit action or a reason for exemption', () => {
+  // Logout logs an existing session; clearing a stale cookie alone is a no-op.
+  const routes = routeTable(app)
+    .filter(({ method }) => MUTATING.has(method))
+    .map(({ method, path }) => `${method} ${path.replace(/\/$/, '')}`);
+  expect(routes.sort()).toEqual([...Object.keys(mutationAudits), ...Object.keys(auditExemptions)].sort());
+});
 
 async function actions(): Promise<string[]> {
   const rows = await db.select().from(schema.auditLog).orderBy(desc(schema.auditLog.at));
@@ -208,7 +284,7 @@ describe('2026-11-11 audit: what the record misses', () => {
     expect(create.status).toBe(400);
   });
 
-  it.fails('F2 (R7): handing an advisor a client reset link is on the record', async () => {
+  it('F2 (R7): handing an advisor a client reset link is on the record', async () => {
     const advisor = await loginAs(fx, 'provider1');
     const res = await request(app).post(`/api/clients/${fx.client1a.id}/password-reset`).set('Cookie', advisor);
     expect(res.status).toBe(200);
@@ -216,16 +292,17 @@ describe('2026-11-11 audit: what the record misses', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ actorKind: 'provider', actorId: fx.provider1.id, clientId: fx.client1a.id });
     expect(JSON.stringify(rows[0].meta ?? {})).not.toContain(res.body.link);
+    expect(JSON.stringify(rows[0].meta ?? {})).not.toContain(res.body.link.split('/').at(-1));
   });
 
-  it.fails('F8 (R7): a client signing in is on the record, as an advisor is', async () => {
+  it('F8 (R7): a client signing in is on the record, as an advisor is', async () => {
     await passwordLogin(fx, 'client1a');
     const rows = await rowsFor('auth.login');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ targetType: 'client', targetId: fx.client1a.id, actorKind: 'client', actorId: fx.client1a.id });
   });
 
-  it.fails('F8 (R7): reopening a waived line is on the record', async () => {
+  it('F8 (R7): reopening a waived line is on the record', async () => {
     const advisor = await loginAs(fx, 'provider1');
     const line = `/api/requests/${fx.client1a.request}`;
     expect((await request(app).post(`${line}/waive`).set('Cookie', advisor).send({ reason: 'Not this year.' })).status).toBe(200);
@@ -233,7 +310,7 @@ describe('2026-11-11 audit: what the record misses', () => {
     expect(await rowsFor('request.reopened')).toHaveLength(1);
   });
 
-  it.fails('F8 (R7): reopening an engagement is on the record', async () => {
+  it('F8 (R7): reopening an engagement is on the record', async () => {
     const advisor = await loginAs(fx, 'provider1');
     const engagement = `/api/engagements/${fx.client1a.engagement}`;
     expect((await request(app).post(`${engagement}/close`).set('Cookie', advisor)).status).toBe(200);
@@ -249,7 +326,7 @@ describe('2026-11-11 audit: what the record misses', () => {
     expect(await rowsFor('document.unarchived')).toHaveLength(1);
   });
 
-  it.fails('F8 (R7): editing a line or an engagement is on the record, naming fields but not values', async () => {
+  it('F8 (R7): editing a line or an engagement is on the record, naming fields but not values', async () => {
     const advisor = await loginAs(fx, 'provider1');
     const lineTitle = 'Homeowner insurance policy, renamed';
     const engagementTitle = '1A 2026 Return, renamed';
@@ -267,5 +344,31 @@ describe('2026-11-11 audit: what the record misses', () => {
     expect(blob).toContain('title');
     expect(blob).not.toContain(lineTitle);
     expect(blob).not.toContain(engagementTitle);
+  });
+
+  it('records filing, client and template edits with field names only', async () => {
+    const advisor = await loginAs(fx, 'provider1');
+    const privateValue = 'Private tax details for this test';
+    const edits = [
+      { path: `/api/documents/${fx.client1a.upload}`, patch: { displayName: privateValue }, field: 'displayName', action: 'document.edited' },
+      { path: `/api/clients/${fx.client1a.id}`, patch: { name: privateValue }, field: 'name', action: 'client.edited' },
+    ];
+    for (const { path, patch, field, action } of edits) {
+      expect((await request(app).patch(path).set('Cookie', advisor).send(patch)).status).toBe(200);
+      const [row] = await rowsFor(action);
+      expect(row.meta).toEqual({ fields: [field] });
+    }
+
+    const template = await request(app).post('/api/templates').set('Cookie', advisor)
+      .send({ name: privateValue, items: [{ key: 'test', title: privateValue }] });
+    expect(template.status).toBe(201);
+    const path = `/api/templates/${template.body.id}`;
+    expect((await request(app).patch(path).set('Cookie', advisor).send({ name: privateValue + ' edited' })).status).toBe(200);
+    expect((await request(app).delete(path).set('Cookie', advisor)).status).toBe(200);
+    for (const action of ['template.created', 'template.edited', 'template.deleted']) {
+      const [row] = await rowsFor(action);
+      expect(row.targetId).toBe(template.body.id);
+      expect(row.meta).toEqual(action === 'template.edited' ? { fields: ['name'] } : {});
+    }
   });
 });

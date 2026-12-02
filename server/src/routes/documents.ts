@@ -440,23 +440,26 @@ router.post('/', async (req, res) => {
   }
 
   const category = data.category || 'Documents';
-  const [doc] = await db
-    .insert(schema.documents)
-    .values({
-      clientId: data.clientId,
-      firmId: auth.firmId,
-      name: data.name,
-      displayName: data.name,
-      category,
-      engagementId,
-      /* An advisor's own file is material they are sending; a client's is a
-         submission. The old rule read the folder name, which meant renaming a
-         drawer changed what a document was. */
-      kind: auth.kind === 'provider' ? 'deliverable' : 'client_upload',
-      uploadedByKind: auth.kind,
-      uploadedById: auth.sub,
-    })
-    .returning();
+  const doc = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(schema.documents)
+      .values({
+        clientId: data.clientId,
+        firmId: auth.firmId,
+        name: data.name,
+        displayName: data.name,
+        category,
+        engagementId,
+        kind: auth.kind === 'provider' ? 'deliverable' : 'client_upload',
+        uploadedByKind: auth.kind,
+        uploadedById: auth.sub,
+      })
+      .returning();
+    await auditRequest(req, {
+      action: 'document.created', targetType: 'document', targetId: row.id, clientId: row.clientId,
+    }, tx);
+    return row;
+  });
 
   await recordActivity({
     firmId: auth.firmId,
@@ -521,11 +524,18 @@ router.patch('/:id', async (req, res) => {
     if (!engagement || engagement.clientId !== doc.clientId) return notFound(res);
   }
 
-  const [updated] = await db
-    .update(schema.documents)
-    .set({ ...parsed.data, updatedAt: new Date() })
-    .where(eq(schema.documents.id, doc.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(schema.documents)
+      .set({ ...parsed.data, updatedAt: new Date() })
+      .where(eq(schema.documents.id, doc.id))
+      .returning();
+    await auditRequest(req, {
+      action: 'document.edited', targetType: 'document', targetId: row.id, clientId: row.clientId,
+      meta: { fields: Object.keys(parsed.data) },
+    }, tx);
+    return row;
+  });
 
   res.json(serializeDocument(updated));
 });

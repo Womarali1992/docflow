@@ -2,6 +2,7 @@ import { asyncRouter } from './async-router.js';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, schema } from '../db/client.js';
+import { auditRequest } from '../db/audit.js';
 import { authenticate } from '../middleware/auth.js';
 import { recordActivity } from '../db/activity-log.js';
 import { notify, notifyAdvisors } from '../notify.js';
@@ -97,18 +98,22 @@ router.post('/', async (req, res) => {
     if (!c || c.firmId !== firmId) return res.status(404).json({ error: 'Not found' });
   }
 
-  const [msg] = await db
-    .insert(schema.messages)
-    .values({
-      clientId,
-      firmId,
-      documentId: parsed.data.documentId,
-      senderKind: auth.kind,
-      senderId: auth.sub,
-      senderName: auth.name,
-      content: parsed.data.content,
-    })
-    .returning();
+  const msg = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(schema.messages)
+      .values({
+        clientId,
+        firmId,
+        documentId: parsed.data.documentId,
+        senderKind: auth.kind,
+        senderId: auth.sub,
+        senderName: auth.name,
+        content: parsed.data.content,
+      })
+      .returning();
+    await auditRequest(req, { action: 'message.sent', targetType: 'message', targetId: row.id, clientId }, tx);
+    return row;
+  });
 
   /* To the other side of the thread, and never with the message text: the
      notification list is glanced at, and a subject line is not a safe place

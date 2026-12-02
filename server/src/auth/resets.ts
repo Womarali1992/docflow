@@ -12,6 +12,7 @@ import type { PasswordReset } from '../db/schema.js';
 import { hashPassword } from './passwords.js';
 import { hashToken, revokeAllSessions } from './sessions.js';
 import { appBaseUrl, newToken } from './tokens.js';
+import { audit, type AuditEntry } from '../db/audit.js';
 
 export const RESET_TTL_MS = 60 * 60 * 1000;
 
@@ -22,7 +23,12 @@ export function resetLink(token: string): string {
 }
 
 /** Issues a fresh single-use reset link and retires every unused older one for the user. */
-export async function createPasswordReset(userKind: UserKind, userId: string, now = new Date()): Promise<{ token: string; expiresAt: Date }> {
+export async function createPasswordReset(
+  userKind: UserKind,
+  userId: string,
+  now = new Date(),
+  auditEntry?: AuditEntry
+): Promise<{ token: string; expiresAt: Date }> {
   const { token, tokenHash } = newToken();
   const expiresAt = new Date(now.getTime() + RESET_TTL_MS);
   await db.transaction(async (tx) => {
@@ -30,6 +36,7 @@ export async function createPasswordReset(userKind: UserKind, userId: string, no
       .delete(schema.passwordResets)
       .where(and(eq(schema.passwordResets.userKind, userKind), eq(schema.passwordResets.userId, userId), isNull(schema.passwordResets.usedAt)));
     await tx.insert(schema.passwordResets).values({ userKind, userId, tokenHash, expiresAt, createdAt: now });
+    if (auditEntry) await audit(auditEntry, tx);
   });
   return { token, expiresAt };
 }

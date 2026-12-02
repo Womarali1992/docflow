@@ -7,9 +7,10 @@
 import { asyncRouter } from './async-router.js';
 import { z } from 'zod';
 import { authenticateAnyStage } from '../middleware/auth.js';
-import { auditRequest } from '../db/audit.js';
+import { auditRequest, ipOf } from '../db/audit.js';
 import { setSessionStage } from '../auth/sessions.js';
 import {
+  RECOVERY_CODE_COUNT,
   beginEnrollment,
   completeEnrollment,
   consumeRecoveryCode,
@@ -51,6 +52,10 @@ router.post('/verify', mfaVerifyLimiter, async (req, res) => {
   }
 
   if (session.stage !== 'active') await setSessionStage(session.id, 'active');
+  await auditRequest(req, {
+    action: 'auth.mfa_verified', targetType: auth.kind, targetId: auth.sub,
+    meta: { method: 'code' in parsed.data ? 'totp' : 'recovery_code' },
+  });
   const recoveryCodesLeft = await countUnusedRecoveryCodes(auth.kind, auth.sub);
   res.json({ stage: 'active', recoveryCodesLeft });
 });
@@ -62,6 +67,7 @@ router.post('/enroll', async (req, res) => {
   if (!started) {
     return res.status(409).json({ error: 'Two-step verification is already set up. Ask your advisor or administrator to reset it.', code: 'already_enrolled' });
   }
+  await auditRequest(req, { action: 'auth.mfa_enrollment_started', targetType: auth.kind, targetId: auth.sub });
   res.json({ ...started, issuer: process.env.MFA_ISSUER || 'DocFlow', account: auth.email });
 });
 
@@ -106,7 +112,16 @@ router.post('/recovery-codes', mfaVerifyLimiter, async (req, res) => {
   const result = await consumeTotp(mfa, parsed.data.code);
   if (result !== 'ok') return res.status(401).json(invalidCode);
 
-  const recoveryCodes = await regenerateRecoveryCodes(auth.kind, auth.sub);
+  const recoveryCodes = await regenerateRecoveryCodes(auth.kind, auth.sub, undefined, {
+    action: 'auth.recovery_codes_regenerated',
+    targetType: auth.kind,
+    targetId: auth.sub,
+    actorKind: auth.kind,
+    actorId: auth.sub,
+    clientId: auth.kind === 'client' ? auth.sub : null,
+    ip: ipOf(req),
+    meta: { count: RECOVERY_CODE_COUNT },
+  });
   res.json({ recoveryCodes });
 });
 

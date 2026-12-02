@@ -105,7 +105,14 @@ router.patch('/:id', async (req, res) => {
   const updates: Partial<typeof schema.requests.$inferInsert> = { ...rest, updatedAt: new Date() };
   if (dueDate !== undefined) updates.dueDate = dueDate === null ? null : new Date(dueDate);
 
-  const [updated] = await db.update(schema.requests).set(updates).where(eq(schema.requests.id, request.id)).returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx.update(schema.requests).set(updates).where(eq(schema.requests.id, request.id)).returning();
+    await auditRequest(req, {
+      action: 'request.edited', targetType: 'request', targetId: row.id, clientId: row.clientId,
+      meta: { fields: Object.keys(parsed.data) },
+    }, tx);
+    return row;
+  });
   res.json(await present(updated));
 });
 
@@ -213,7 +220,13 @@ router.post('/:id/reopen', async (req, res) => {
   if (!(await requireOpenEngagement(res, req.auth!, request.engagementId))) return;
 
   const now = new Date();
-  const updated = await reopenLine(db, request.id, now);
+  const updated = await db.transaction(async (tx) => {
+    const row = await reopenLine(tx, request.id, now);
+    await auditRequest(req, {
+      action: 'request.reopened', targetType: 'request', targetId: row.id, clientId: row.clientId,
+    }, tx);
+    return row;
+  });
 
   res.json(await present(updated, now));
 });
@@ -337,16 +350,23 @@ router.post('/:id/respond', async (req, res) => {
   }
 
   const now = new Date();
-  const [updated] = await db
-    .update(schema.requests)
-    .set({
-      clientResponseKind: parsed.data.kind,
-      clientResponseNote: parsed.data.note ?? null,
-      clientResponseAt: now,
-      updatedAt: now,
-    })
-    .where(eq(schema.requests.id, request.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(schema.requests)
+      .set({
+        clientResponseKind: parsed.data.kind,
+        clientResponseNote: parsed.data.note ?? null,
+        clientResponseAt: now,
+        updatedAt: now,
+      })
+      .where(eq(schema.requests.id, request.id))
+      .returning();
+    await auditRequest(req, {
+      action: 'request.responded', targetType: 'request', targetId: row.id, clientId: row.clientId,
+      meta: { kind: parsed.data.kind },
+    }, tx);
+    return row;
+  });
 
   // Only the advisor can take a line off the list, so they have to hear about it.
   await notifyAdvisors(request.clientId, {

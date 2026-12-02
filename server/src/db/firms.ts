@@ -2,6 +2,7 @@ import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { db, schema } from './client.js';
 import { isMailConfigured } from '../jobs/mail.js';
 import type { NewProvider, Provider } from './schema.js';
+import { audit } from './audit.js';
 
 /**
  * A new advisor account founds a firm of its own and owns it.
@@ -12,10 +13,10 @@ import type { NewProvider, Provider } from './schema.js';
  * `0011_firms` named the firms it backfilled, which is also the fallback every
  * email sign-off already uses: the firm name, or else the advisor's own.
  */
-export async function createFirmWithOwner({
-  firmName,
-  ...values
-}: Omit<NewProvider, 'firmId' | 'role'> & { firmName?: string | null }): Promise<Provider> {
+export async function createFirmWithOwner(
+  { firmName, ...values }: Omit<NewProvider, 'firmId' | 'role'> & { firmName?: string | null },
+  signup?: { ip: string | null }
+): Promise<Provider> {
   return db.transaction(async (tx) => {
     const [firm] = await tx
       .insert(schema.firms)
@@ -25,6 +26,16 @@ export async function createFirmWithOwner({
       .insert(schema.providers)
       .values({ ...values, firmId: firm.id, role: 'owner' })
       .returning();
+    if (signup) {
+      await audit({
+        action: 'auth.provider_signed_up',
+        targetType: 'provider',
+        targetId: provider.id,
+        actorKind: 'provider',
+        actorId: provider.id,
+        ip: signup.ip,
+      }, tx);
+    }
     return provider;
   });
 }
