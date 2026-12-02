@@ -187,10 +187,10 @@ describe('mfa', () => {
       expect((await clients(loser)).status).toBe(403);
     });
 
-    it('throttles after 5 wrong codes per session and keeps the session pre-auth', async () => {
+    it('throttles after 5 wrong codes per account and keeps new sessions pre-auth', async () => {
       const { cookie } = await passwordLogin(fx, 'provider1');
       for (let i = 0; i < 5; i++) {
-        const res = await verify(cookie, { code: '000000' });
+        const res = await verify(cookie, { code: '0000000' });
         expect(res.status, `attempt ${i + 1}`).toBe(401);
       }
       const locked = await verify(cookie, { code: totpCode() });
@@ -198,9 +198,12 @@ describe('mfa', () => {
       expect(locked.body.code).toBe('rate_limited');
       expect((await sessionRow(cookie)).stage).toBe('preauth');
 
-      // The lock is per session: a fresh login is not punished for the other tab's failures.
       const { cookie: fresh } = await passwordLogin(fx, 'provider1');
-      expect((await verify(fresh, { code: totpCode() })).status).toBe(200);
+      expect((await verify(fresh, { code: totpCode() })).status).toBe(429);
+      expect((await sessionRow(fresh)).stage).toBe('preauth');
+
+      const { cookie: other } = await passwordLogin(fx, 'provider2');
+      expect((await verify(other, { code: totpCode() })).status).toBe(200);
     });
 
     it('refuses a code for an account that is not enrolled and points at enrollment', async () => {
@@ -248,7 +251,7 @@ describe('mfa', () => {
       expect(decryptSecret(pending!.secretEnc)).toBe(start.body.secret);
 
       // A wrong code does not enroll; the session stays where it was.
-      const wrong = await request(app).post('/api/auth/mfa/enroll/confirm').set('Cookie', cookie).send({ code: '000000' });
+      const wrong = await request(app).post('/api/auth/mfa/enroll/confirm').set('Cookie', cookie).send({ code: '0000000' });
       expect(wrong.status).toBe(401);
       expect((await sessionRow(cookie)).stage).toBe('mfa_enroll');
 
@@ -285,7 +288,7 @@ describe('mfa', () => {
       await unenroll(fx, 'provider2');
       const { cookie } = await passwordLogin(fx, 'provider2');
 
-      const early = await request(app).post('/api/auth/mfa/enroll/confirm').set('Cookie', cookie).send({ code: '000000' });
+      const early = await request(app).post('/api/auth/mfa/enroll/confirm').set('Cookie', cookie).send({ code: '0000000' });
       expect(early.status).toBe(409);
       expect(early.body.code).toBe('not_started');
 
@@ -353,7 +356,7 @@ describe('mfa', () => {
       const { cookie } = await passwordLogin(fx, 'provider1');
       expect((await verify(cookie, { code: generateCode(secret) })).status).toBe(200);
 
-      const wrong = await request(app).post('/api/auth/mfa/recovery-codes').set('Cookie', cookie).send({ code: '000000' });
+      const wrong = await request(app).post('/api/auth/mfa/recovery-codes').set('Cookie', cookie).send({ code: '0000000' });
       expect(wrong.status).toBe(401);
       expect((await recoveryRows(fx, 'provider1')).filter((r) => r.usedAt === null)).toHaveLength(RECOVERY_CODE_COUNT);
 
@@ -427,24 +430,25 @@ describe('2026-11-11 audit: wrong codes', () => {
     fx = await seedFixture();
   });
 
-  it.fails('F3 (R8): wrong codes are counted per account, so signing in again buys no more guesses', async () => {
+  it('F3 (R8): wrong codes are counted per account, so signing in again buys no more guesses', async () => {
     const { cookie: first } = await passwordLogin(fx, 'client1a');
     for (let i = 0; i < 5; i++) {
-      expect((await verify(first, { code: '000000' })).status, `attempt ${i + 1}`).toBe(401);
+      expect((await verify(first, { code: '0000000' })).status, `attempt ${i + 1}`).toBe(401);
     }
-    expect((await verify(first, { code: '000000' })).status).toBe(429);
+    expect((await verify(first, { code: '0000000' })).status).toBe(429);
 
     const { cookie: second } = await passwordLogin(fx, 'client1a');
-    const again = await verify(second, { code: '000000' });
+    const again = await verify(second, { code: '0000000' });
     expect(again.status).toBe(429);
     expect(again.body.code).toBe('rate_limited');
   });
 
-  it.fails('F3 (R8): a wrong code is on the record', async () => {
+  it('F3 (R8): a wrong code is on the record', async () => {
     const { cookie } = await passwordLogin(fx, 'client1a');
-    expect((await verify(cookie, { code: '000000' })).status).toBe(401);
+    expect((await verify(cookie, { code: '0000000' })).status).toBe(401);
     const rows = (await db.select().from(schema.auditLog)).filter((r) => r.action === 'auth.mfa_failed');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ actorKind: 'client', actorId: fx.client1a.id });
+    expect(rows[0].meta).toEqual({ method: 'totp', step: 'verify' });
   });
 });

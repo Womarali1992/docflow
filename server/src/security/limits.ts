@@ -78,14 +78,17 @@ export const uploadLimiter = rateLimit({
   message: { error: 'Too many uploads in a short time. Please wait a few minutes.', code: 'rate_limited' },
 });
 
-/** 5 wrong codes / 15 min per session; a correct code does not count. */
+/** 5 wrong codes / 15 min per account, even across different sessions. */
 export const mfaVerifyLimiter = rateLimit({
   windowMs: FIFTEEN_MINUTES,
   limit: limitFromEnv('RATE_LIMIT_MFA_VERIFY', 5),
   standardHeaders: true,
   legacyHeaders: false,
   skipSuccessfulRequests: true,
-  keyGenerator: (req: Request) => throttleKey(req),
+  // Only a rejected verification spends the budget. Validation and enrollment
+  // state errors do not use a guess.
+  requestWasSuccessful: (_req, res) => res.statusCode !== 401,
+  keyGenerator: (req: Request) => req.auth ? `mfa:${req.auth.kind}:${req.auth.sub}` : throttleKey(req),
   message: { error: 'Too many verification attempts. Please try again later.', code: 'rate_limited' },
 });
 

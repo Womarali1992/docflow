@@ -5,6 +5,7 @@
  * `verify` and `enroll/confirm` move the session to `active`.
  */
 import { asyncRouter } from './async-router.js';
+import type { Request } from 'express';
 import { z } from 'zod';
 import { authenticateAnyStage } from '../middleware/auth.js';
 import { auditRequest, ipOf } from '../db/audit.js';
@@ -31,6 +32,17 @@ const verifySchema = z.union([codeSchema, z.object({ recoveryCode: z.string().mi
 
 const invalidCode = { error: 'That code is not valid. Check your authenticator and try again.', code: 'invalid_code' };
 
+async function recordFailedCode(req: Request, method: 'totp' | 'recovery_code', step: 'verify' | 'enrollment' | 'regeneration') {
+  const auth = req.auth!;
+  await auditRequest(req, {
+    action: 'auth.mfa_failed',
+    targetType: auth.kind,
+    targetId: auth.sub,
+    clientId: auth.kind === 'client' ? auth.sub : null,
+    meta: { method, step },
+  });
+}
+
 /* Second step of login: a TOTP code or one recovery code. */
 router.post('/verify', mfaVerifyLimiter, async (req, res) => {
   const parsed = verifySchema.safeParse(req.body);
@@ -45,10 +57,16 @@ router.post('/verify', mfaVerifyLimiter, async (req, res) => {
 
   if ('code' in parsed.data) {
     const result = await consumeTotp(mfa, parsed.data.code);
-    if (result !== 'ok') return res.status(401).json(invalidCode);
+    if (result !== 'ok') {
+      await recordFailedCode(req, 'totp', 'verify');
+      return res.status(401).json(invalidCode);
+    }
   } else {
     const ok = await consumeRecoveryCode(auth.kind, auth.sub, parsed.data.recoveryCode);
-    if (!ok) return res.status(401).json({ error: 'That recovery code is not valid or was already used.', code: 'invalid_code' });
+    if (!ok) {
+      await recordFailedCode(req, 'recovery_code', 'verify');
+      return res.status(401).json({ error: 'That recovery code is not valid or was already used.', code: 'invalid_code' });
+    }
   }
 
   if (session.stage !== 'active') await setSessionStage(session.id, 'active');
@@ -83,7 +101,10 @@ router.post('/enroll/confirm', mfaVerifyLimiter, async (req, res) => {
   if (isEnrolled(mfa)) return res.status(409).json({ error: 'Two-step verification is already set up.', code: 'already_enrolled' });
 
   const result = await consumeTotp(mfa, parsed.data.code);
-  if (result !== 'ok') return res.status(401).json(invalidCode);
+  if (result !== 'ok') {
+    await recordFailedCode(req, 'totp', 'enrollment');
+    return res.status(401).json(invalidCode);
+  }
 
   const recoveryCodes = await completeEnrollment(mfa);
   await auditRequest(req, {
@@ -110,7 +131,10 @@ router.post('/recovery-codes', mfaVerifyLimiter, async (req, res) => {
   if (!isEnrolled(mfa)) return res.status(409).json({ error: 'Set up two-step verification first', code: 'not_enrolled' });
 
   const result = await consumeTotp(mfa, parsed.data.code);
-  if (result !== 'ok') return res.status(401).json(invalidCode);
+  if (result !== 'ok') {
+    await recordFailedCode(req, 'totp', 'regeneration');
+    return res.status(401).json(invalidCode);
+  }
 
   const recoveryCodes = await regenerateRecoveryCodes(auth.kind, auth.sub, undefined, {
     action: 'auth.recovery_codes_regenerated',

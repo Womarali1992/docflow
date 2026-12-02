@@ -1,13 +1,39 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db/client.js';
 import { PASSWORD, app, request, seedFixture, type Fixture } from './helpers.js';
+import { bcryptCost } from '../src/auth/passwords.js';
 
 describe('auth', () => {
   let fx: Fixture;
 
   beforeEach(async () => {
     fx = await seedFixture();
+  });
+
+  it('performs a bcrypt comparison for missing accounts and accounts without a password', async () => {
+    await db.update(schema.clients).set({ passwordHash: null }).where(eq(schema.clients.id, fx.client1a.id));
+    const compare = vi.spyOn(bcrypt, 'compare');
+    try {
+      for (const [kind, email] of [
+        ['provider', 'missing@example.test'],
+        ['client', 'missing@example.test'],
+        ['client', fx.client1a.email],
+      ]) {
+        const res = await request(app).post('/api/auth/login').send({ kind, email, password: PASSWORD });
+        expect(res.status).toBe(401);
+        expect(res.body).toEqual({ error: 'Invalid credentials' });
+        expect(res.headers['set-cookie']).toBeUndefined();
+      }
+      expect(compare).toHaveBeenCalledTimes(3);
+      const hashes = compare.mock.calls.map(([, hash]) => hash);
+      expect(new Set(hashes).size).toBe(1);
+      expect(hashes[0]).toMatch(/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/);
+      expect(bcrypt.getRounds(hashes[0])).toBe(bcryptCost());
+    } finally {
+      compare.mockRestore();
+    }
   });
 
   it('enables advisor signup only when ALLOW_PROVIDER_SIGNUP=true', async () => {
