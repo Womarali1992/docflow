@@ -12,10 +12,13 @@
  * between saving a file and running a renderer on it.
  */
 import fs from 'node:fs';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { once } from 'node:events';
+import { get } from 'node:http';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db/client.js';
 import { absPathForKey } from '../src/files/store.js';
+import * as sniff from '../src/files/sniff.js';
 import { FIXTURES } from './fixtures.js';
 import { PDF_BYTES, app, binaryParser, loginAs, request, seedFixture, type Fixture } from './helpers.js';
 
@@ -94,6 +97,42 @@ describe('downloading a version', () => {
     const res = await request(app).get(dl(fx.client1a.upload, fx.client1a.uploadVersion)).set('Cookie', client);
     expect(res.status).toBe(404);
     expect(res.body.error).toMatch(/missing/i);
+  });
+
+  it('handles a client disconnect after delivery starts', async () => {
+    const client = await loginAs(fx, 'client1a');
+    const [version] = await db.select().from(schema.documentVersions).where(eq(schema.documentVersions.id, fx.client1a.uploadVersion));
+    const bytes = Buffer.alloc(8 * 1024 * 1024);
+    PDF_BYTES.copy(bytes);
+    fs.writeFileSync(absPathForKey(version.storageKey), bytes);
+    await db.update(schema.documentVersions).set({ sizeBytes: bytes.length })
+      .where(eq(schema.documentVersions.id, version.id));
+
+    const errors = vi.spyOn(console, 'error');
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+      const req = get({
+        host: '127.0.0.1',
+        port: address.port,
+        path: dl(fx.client1a.upload, version.id),
+        headers: { Cookie: client },
+      });
+      const [res] = await once(req, 'response');
+      expect(res.statusCode).toBe(200);
+      await once(res, 'data');
+      res.destroy();
+      await once(res, 'close');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      // Let the server finish handling the socket close before checking its errors.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const reportedErrors = errors.mock.calls.slice();
+      errors.mockRestore();
+      expect(reportedErrors).toEqual([]);
+    }
   });
 });
 
@@ -287,8 +326,8 @@ describe('the legacy download still works', () => {
  * The 2026-11-11 engineering audit, finding 5, as the behaviour the refactor
  * plan asks for (docs/AUDIT-REFACTOR-PLAN.md, R5): the older route is the one
  * the portal's "Shared with you" page and the advisor's deliverables list use,
- * so it has to be the same delivery as the per-version route. Both rows start
- * as `it.fails`; R5 flips them.
+ * so it has to be the same delivery as the per-version route. Both rows started
+ * as `it.fails` in R0; R5 made them pass.
  */
 describe('2026-11-11 audit: one delivery path', () => {
   let fx: Fixture;
@@ -297,7 +336,40 @@ describe('2026-11-11 audit: one delivery path', () => {
     fx = await seedFixture();
   });
 
-  it.fails('F5 (R5): a download through /documents/:id/download is on the record', async () => {
+  it('refuses a current-version pointer to another client’s document', async () => {
+    const client = await loginAs(fx, 'client1a');
+    await db.update(schema.documents).set({ currentVersionId: fx.client2a.uploadVersion })
+      .where(eq(schema.documents.id, fx.client1a.upload));
+
+    const res = await request(app).get(`/api/documents/${fx.client1a.upload}/download`).set('Cookie', client);
+    expect(res.status).toBe(404);
+    expect(res.headers['content-disposition']).toBeUndefined();
+    const reads = await db.select().from(schema.auditLog)
+      .where(eq(schema.auditLog.targetId, fx.client2a.uploadVersion));
+    expect(reads).toHaveLength(0);
+  });
+
+  it.each(['no match', 'timeout'])('requires a positively detected preview type (%s)', async (failure) => {
+    const client = await loginAs(fx, 'client1a');
+    const detector = vi.spyOn(sniff, 'sniffHead');
+    if (failure === 'timeout') detector.mockRejectedValue(new sniff.SniffTimeout(1));
+    else detector.mockResolvedValue(null);
+
+    try {
+      const open = await request(app).get(`/api/documents/${fx.client1a.upload}/download`).set('Cookie', client);
+      expect(open.status).toBe(200);
+      expect(open.headers['content-type']).toBe('application/octet-stream');
+      expect(open.headers['content-disposition']).toMatch(/^attachment;/);
+
+      const preview = await request(app).get(pv(fx.client1a.upload, fx.client1a.uploadVersion)).set('Cookie', client);
+      expect(preview.status).toBe(415);
+      expect(preview.body.code).toBe('not_previewable');
+    } finally {
+      detector.mockRestore();
+    }
+  });
+
+  it('F5 (R5): a download through /documents/:id/download is on the record', async () => {
     const client = await loginAs(fx, 'client1a');
     const res = await request(app)
       .get(`/api/documents/${fx.client1a.deliverable}/download?disposition=attachment`)
@@ -309,7 +381,7 @@ describe('2026-11-11 audit: one delivery path', () => {
     expect(rows[0]).toMatchObject({ actorKind: 'client', actorId: fx.client1a.id, targetId: fx.client1a.deliverableVersion });
   });
 
-  it.fails('F5 (R5): an inline answer is sandboxed and typed from the bytes', async () => {
+  it('F5 (R5): an inline answer is sandboxed and typed from the bytes', async () => {
     const client = await loginAs(fx, 'client1a');
     // A row that lies: the file on disk is a PDF, the row says it is a spreadsheet.
     await db
@@ -326,5 +398,34 @@ describe('2026-11-11 audit: one delivery path', () => {
     expect(res.headers['content-disposition']).toMatch(/^inline;/);
     expect(res.headers['content-type']).toBe('application/pdf');
     expect(res.headers['content-security-policy']).toBe('sandbox');
+
+    const rows = await db.select().from(schema.auditLog).where(eq(schema.auditLog.action, 'document.previewed'));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ actorKind: 'client', targetId: fx.client1a.uploadVersion });
+  });
+
+  /* A link that names no disposition opens what a browser shows safely, and
+     downloads the rest: an Office file never renders inline from this route. */
+  it('a link with no disposition downloads a file the browser should not render', async () => {
+    const client = await loginAs(fx, 'client1a');
+    const up = await request(app)
+      .post(`/api/engagements/${fx.client1a.engagement}/uploads`)
+      .set('Cookie', client)
+      .attach('file', Buffer.from(FIXTURES.xlsx.bytes), { filename: FIXTURES.xlsx.name });
+    expect(up.status).toBe(202);
+    await db
+      .update(schema.documentVersions)
+      .set({ scanStatus: 'clean', publishedAt: new Date() })
+      .where(eq(schema.documentVersions.id, up.body.version.id));
+    await db
+      .update(schema.documents)
+      .set({ currentVersionId: up.body.version.id })
+      .where(eq(schema.documents.id, up.body.document.id));
+
+    const res = await request(app).get(`/api/documents/${up.body.document.id}/download`).set('Cookie', client);
+    expect(res.status).toBe(200);
+    expect(res.headers['content-disposition']).toMatch(/^attachment;/);
+    expect(res.headers['content-security-policy']).not.toBe('sandbox');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
   });
 });
