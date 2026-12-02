@@ -6,7 +6,6 @@ import { db, schema } from '../db/client.js';
 import { authenticate, requireProvider } from '../middleware/auth.js';
 import { revokeAllSessions } from '../auth/sessions.js';
 import { createInvitation, dropUnusedInvitations, invitationLink } from '../auth/invitations.js';
-import { hashPassword, passwordSchema } from '../auth/passwords.js';
 import { normalizeEmail } from '../auth/email.js';
 import { createPasswordReset, resetLink } from '../auth/resets.js';
 import { enqueueEmail } from '../jobs/mail.js';
@@ -128,10 +127,9 @@ const createClientSchema = z.object({
   accountId: z.string().optional(),
   plan: z.string().optional(),
   aum: z.number().nonnegative().nullable().optional(),
-  password: passwordSchema.optional(),
   /* Who looks after them; the advisor adding the client unless said otherwise, null for nobody yet. */
   assignedAdvisorId: z.string().uuid().nullable().optional(),
-});
+}).strict();
 
 /* Says nothing about other firms: an id from elsewhere is refused exactly like a made-up one. */
 const NOT_IN_FIRM = { error: 'Choose an active advisor of this firm.', code: 'not_in_firm' };
@@ -164,7 +162,7 @@ function isUniqueViolation(err: unknown): boolean {
 router.post('/', requireProvider, async (req, res) => {
   const parsed = createClientSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid input', issues: parsed.error.issues });
-  const { name, email, accountId, plan, aum, password } = parsed.data;
+  const { name, email, accountId, plan, aum } = parsed.data;
   const assignedProviderId = parsed.data.assignedAdvisorId === undefined ? req.auth!.sub : parsed.data.assignedAdvisorId;
   if (assignedProviderId && !(await activeAdvisorInFirm(req.auth!.firmId, assignedProviderId))) {
     return res.status(400).json(NOT_IN_FIRM);
@@ -172,7 +170,6 @@ router.post('/', requireProvider, async (req, res) => {
 
   if (await emailIsTaken(req.auth!.firmId, email)) return res.status(409).json(EMAIL_TAKEN);
 
-  const passwordHash = password ? await hashPassword(password) : null;
   let created: { id: string };
   try {
     [created] = await db
@@ -183,8 +180,6 @@ router.post('/', requireProvider, async (req, res) => {
         name,
         email,
         emailNormalized: normalizeEmail(email),
-        passwordHash,
-        passwordChangedAt: passwordHash ? new Date() : null,
         accountId: accountId || `CL-${Date.now().toString().slice(-5)}`,
         plan: plan || 'Core',
         aum: aum === null || aum === undefined ? null : String(aum),
@@ -201,7 +196,7 @@ router.post('/', requireProvider, async (req, res) => {
     targetId: created.id,
     clientId: created.id,
     // The address is hashed: an audit log is not a place to keep contact details.
-    meta: { emailHash: hashedEmail(email), withPassword: Boolean(passwordHash) },
+    meta: { emailHash: hashedEmail(email) },
   });
   res.status(201).json(await loadClientRow(created.id, 'provider'));
 });
@@ -211,8 +206,7 @@ const updateClientSchema = z.object({
   email: z.string().email().optional(),
   plan: z.string().optional(),
   aum: z.number().nonnegative().nullable().optional(),
-  password: passwordSchema.optional(),
-});
+}).strict();
 
 router.patch('/:id', requireProvider, async (req, res) => {
   const parsed = updateClientSchema.safeParse(req.body);
@@ -221,7 +215,7 @@ router.patch('/:id', requireProvider, async (req, res) => {
   const existing = await ownClient(req, req.params.id);
   if (!existing) return notFound(res);
 
-  const { name, email, plan, aum, password } = parsed.data;
+  const { name, email, plan, aum } = parsed.data;
   if (email !== undefined && (await emailIsTaken(existing.firmId, email, existing.id))) return res.status(409).json(EMAIL_TAKEN);
 
   const now = new Date();
@@ -233,10 +227,6 @@ router.patch('/:id', requireProvider, async (req, res) => {
   }
   if (plan !== undefined) updates.plan = plan;
   if (aum !== undefined) updates.aum = aum === null ? null : String(aum);
-  if (password !== undefined) {
-    updates.passwordHash = await hashPassword(password);
-    updates.passwordChangedAt = now;
-  }
 
   try {
     await db.update(schema.clients).set(updates).where(eq(schema.clients.id, req.params.id));
@@ -244,8 +234,6 @@ router.patch('/:id', requireProvider, async (req, res) => {
     if (isUniqueViolation(err)) return res.status(409).json(EMAIL_TAKEN);
     throw err;
   }
-  // A new password ends every session the client had (plan: revocation paths).
-  if (password !== undefined) await revokeAllSessions('client', req.params.id);
 
   // The sign-in address decides who receives the reset links, so moving it is
   // on the record — hashed, like every address in the log (2026-10-28 audit).

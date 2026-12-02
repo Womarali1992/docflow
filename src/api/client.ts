@@ -301,12 +301,12 @@ export const api = {
   clients: {
     list: () => request<Client[]>('/clients'),
     get: (id: string) => request<Client>(`/clients/${id}`),
-    create: (input: { name: string; email: string; accountId?: string; plan?: string; aum?: number | null; password?: string; assignedAdvisorId?: string | null }) =>
+    create: (input: { name: string; email: string; accountId?: string; plan?: string; aum?: number | null; assignedAdvisorId?: string | null }) =>
       request<Client>('/clients', {
         method: 'POST',
         body: JSON.stringify(input),
       }),
-    update: (id: string, patch: Partial<{ name: string; email: string; plan: string; aum: number | null; password: string }>) =>
+    update: (id: string, patch: Partial<{ name: string; email: string; plan: string; aum: number | null }>) =>
       request<Client>(`/clients/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
